@@ -233,6 +233,10 @@ class SchedulerOutput:
     # EC Cache Connector metadata
     ec_connector_metadata: ECConnectorMetadata | None = None
 
+    # Asym worker-owned physical slots and weights, keyed by request ID.
+    asym_recipes: dict[str, tuple[tuple[int, float], ...]] | None = None
+    asym_errors: dict[str, str] | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

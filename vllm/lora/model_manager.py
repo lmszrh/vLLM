@@ -320,11 +320,17 @@ class LoRAModelManager:
             #  - given an input 'x' return ''
             return module_name.rpartition(".")[0]
 
+        asym_enabled = self.lora_config.asym_mode != "off"
+        if asym_enabled:
+            from vllm.lora.asym.shared_storage import supports_asym_layer
+
         for module_name, module in self.model.named_modules(remove_duplicate=False):
             if isinstance(module, PPMissingLayer):
                 continue
 
             if not self._match_target_modules(module_name):
+                continue
+            if asym_enabled and not supports_asym_layer(module):
                 continue
 
             punica_wrapper = self._get_punica_wrapper(module_name)
@@ -577,7 +583,9 @@ class LoRAModelManager:
             prefix + "." + r if prefix else r for r in replacements
         ]
 
-    def _create_merged_loras_inplace(self, lora_model: LoRAModel) -> None:
+    def _create_merged_loras_inplace(
+        self, lora_model: LoRAModel, *, pin_weights: bool = True
+    ) -> None:
         for module_name, new_module_names in self.packed_modules.items():
             replacement_loras: list[LoRALayerWeights | None] = []
             replaced_module: set[str] = set()
@@ -623,6 +631,9 @@ class LoRAModelManager:
         for module_name, module in self.modules.items():
             if isinstance(module, FusedMoE3DWithLoRA):
                 self._stack_moe_lora_weights(lora_model, module, module_name)
+
+        if not pin_weights:
+            return
 
         first_lora: LoRALayerWeights = next(iter(lora_model.loras.values()))
         assert first_lora.lora_a is not None

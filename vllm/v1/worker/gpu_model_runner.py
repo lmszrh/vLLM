@@ -386,6 +386,7 @@ class GPUModelRunner(
         self.offload_config = vllm_config.offload_config
         self.compilation_config = vllm_config.compilation_config
         self.lora_config = vllm_config.lora_config
+        self.asym_runtime = None
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
@@ -1720,7 +1721,13 @@ class GPUModelRunner(
             self.num_decode_draft_tokens.copy_to_gpu()
 
         # Hot-Swap lora model
-        if self.lora_config:
+        if self.asym_runtime is not None:
+            self.asym_runtime.bind(
+                scheduler_output.asym_recipes or {},
+                self.input_batch.req_ids,
+                num_scheduled_tokens,
+            )
+        elif self.lora_config:
             assert (
                 np.sum(num_sampled_tokens)
                 <= self.vllm_config.scheduler_config.max_num_batched_tokens
@@ -4275,6 +4282,10 @@ class GPUModelRunner(
                     self.model = self.load_lora_model(
                         self.model, self.vllm_config, self.device
                     )
+                    if self.lora_config.asym_mode != "off":
+                        from vllm.lora.asym.runtime import AsymWorkerRuntime
+
+                        self.asym_runtime = AsymWorkerRuntime(self)
                 if hasattr(self, "drafter"):
                     logger.info_once("Loading drafter model...")
                     self.drafter.load_model(self.model)
@@ -4905,7 +4916,7 @@ class GPUModelRunner(
                 )
 
         with self.maybe_dummy_run_with_lora(
-            self.lora_config,
+            self.lora_config if self.asym_runtime is None else None,
             num_scheduled_tokens,
             num_sampled_tokens,
             remove_lora,

@@ -149,6 +149,11 @@ class Worker(WorkerBase):
             raise ValueError(f"Unknown profiler type: {self.profiler_config.profiler}")
 
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
+        lora_config = vllm_config.lora_config
+        if lora_config is not None and lora_config.asym_mode != "off":
+            from vllm.lora.asym.integration import validate_asym_worker
+
+            validate_asym_worker(vllm_config, self.use_v2_model_runner)
         # pending non-blocking PP send work from the previous iteration
         self._pp_send_work: list[Handle] = []
 
@@ -720,6 +725,10 @@ class Worker(WorkerBase):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
+            if scheduler_output.asym_recipes:
+                self.model_runner.asym_runtime.record_compute(
+                    scheduler_output.asym_recipes
+                )
             if (
                 self.use_v2_model_runner
                 and self.model_runner.is_pooling_model
@@ -806,16 +815,32 @@ class Worker(WorkerBase):
     def execute_dummy_batch(self) -> None:
         self.model_runner._dummy_run(1, uniform_decode=True)
 
+    def asym_prepare(self, candidates, running, live, preemptions):
+        return self.model_runner.asym_runtime.synchronize(
+            candidates, running, live, preemptions
+        )
+
+    def asym_metrics(self):
+        return self.model_runner.asym_runtime.metrics.snapshot()
+
     def add_lora(self, lora_request: LoRARequest) -> bool:
+        if runtime := getattr(self.model_runner, "asym_runtime", None):
+            return runtime.register(lora_request)
         return self.model_runner.add_lora(lora_request)
 
     def remove_lora(self, lora_id: int) -> bool:
+        if runtime := getattr(self.model_runner, "asym_runtime", None):
+            return runtime.remove(lora_id)
         return self.model_runner.remove_lora(lora_id)
 
     def list_loras(self) -> set[int]:
+        if runtime := getattr(self.model_runner, "asym_runtime", None):
+            return runtime.list_adapters()
         return self.model_runner.list_loras()
 
     def pin_lora(self, lora_id: int) -> bool:
+        if runtime := getattr(self.model_runner, "asym_runtime", None):
+            return lora_id in runtime.list_adapters()
         return self.model_runner.pin_lora(lora_id)
 
     def check_health(self) -> None:
@@ -908,6 +933,9 @@ class Worker(WorkerBase):
             )
 
     def shutdown(self) -> None:
+        runner = getattr(self, "model_runner", None)
+        if runtime := getattr(runner, "asym_runtime", None):
+            runtime.shutdown()
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()

@@ -44,7 +44,10 @@ def _get_lora_a_ptr(lora_a_weights: list[torch.Tensor], device: torch.device):
             lora_a_weight = lora_a_weight.squeeze(dim=1)
         else:
             assert lora_a_weight.ndim == 3  # shape:(lora_num,size,rank)
-        assert lora_a_weight.is_contiguous()
+        # Asym broadcasts the same dense A over all logical adapter slots.
+        assert lora_a_weight.is_contiguous() or (
+            lora_a_weight.stride(0) == 0 and lora_a_weight[0].is_contiguous()
+        )
         tensor_ptrs.append(lora_a_weight.data_ptr())
         lora_strides_d0.append(lora_a_weight.stride(0))
         lora_strides_d1.append(lora_a_weight.stride(1))
@@ -97,7 +100,11 @@ def _get_lora_b_ptr(
             lora_b_weight = lora_b_weight.squeeze(dim=1)
         else:
             assert lora_b_weight.ndim == 3  # shape:(lora_num,size,rank)
-        assert lora_b_weight.is_contiguous()
+        # Asym B slots contain dense per-projection views of a common slab.
+        assert lora_b_weight.is_contiguous() or (
+            lora_b_weight.stride(0) >= lora_b_weight[0].numel()
+            and lora_b_weight[0].is_contiguous()
+        )
         tensor_ptrs.append(lora_b_weight.data_ptr())
         lora_strides_d0.append(lora_b_weight.stride(0))
         lora_strides_d1.append(lora_b_weight.stride(1))

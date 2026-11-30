@@ -62,6 +62,15 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         else:
             raise NotImplementedError
 
+        if lora_config.asym_config and lora_config.asym_config.mode != "off":
+            from vllm.lora.asym.shared_storage import allocate_factor_layout
+
+            self.lora_a_stacked, self.lora_b_stacked = allocate_factor_layout(
+                self, lora_a_out_size, (lora_b_out_size,) * self.n_slices
+            )
+            self.output_slices = (lora_b_out_size,)
+            return
+
         self.lora_a_stacked = tuple(
             torch.zeros(
                 max_loras,
@@ -88,7 +97,8 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
 
     def reset_lora(self, index: int):
         for s_index in range(self.n_slices):
-            self.lora_a_stacked[s_index][index] = 0
+            if not getattr(self, "asym_shared_storage", False):
+                self.lora_a_stacked[s_index][index] = 0
             self.lora_b_stacked[s_index][index] = 0
 
     def set_lora(
@@ -112,14 +122,19 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             lora_a = self.slice_lora_a(lora_a)
             lora_b = self.slice_lora_b(lora_b)
 
-        self.lora_a_stacked[0][index, 0, : lora_a.shape[0], : lora_a.shape[1]].copy_(
-            lora_a, non_blocking=True
-        )
+        if not getattr(self, "asym_shared_storage", False):
+            self.lora_a_stacked[0][
+                index, 0, : lora_a.shape[0], : lora_a.shape[1]
+            ].copy_(lora_a, non_blocking=True)
         self.lora_b_stacked[0][index, 0, : lora_b.shape[0], : lora_b.shape[1]].copy_(
             lora_b, non_blocking=True
         )
 
     def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        projection = getattr(self, "asym_projection", None)
+        if projection is not None:
+            return projection(x, bias)
+
         output = self.base_layer.quant_method.apply(self.base_layer, x, bias)
 
         original_shape = output.shape if output.ndim == 3 else None

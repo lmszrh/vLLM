@@ -211,6 +211,14 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             else divide(lora_config.max_lora_rank, self.tp_size)
         )
 
+        if lora_config.asym_mode != "off":
+            from vllm.lora.asym.shared_storage import allocate_factor_layout
+
+            self.lora_a_stacked, self.lora_b_stacked = allocate_factor_layout(
+                self, lora_a_output_size_per_partition, self.output_slices
+            )
+            return
+
         self.lora_a_stacked = tuple(
             torch.zeros(
                 max_loras,
@@ -265,7 +273,10 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             lora_b = self.slice_lora_b(lora_b)
 
         for i in range(self.n_slices):
-            if (lora_a_i := lora_a[i]) is not None:
+            if (
+                not getattr(self, "asym_shared_storage", False)
+                and (lora_a_i := lora_a[i]) is not None
+            ):
                 self.lora_a_stacked[i][
                     index, 0, : lora_a_i.shape[0], : lora_a_i.shape[1]
                 ].copy_(lora_a_i, non_blocking=True)

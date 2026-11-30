@@ -92,6 +92,7 @@ from vllm.config.scheduler import SchedulerPolicy
 from vllm.config.utils import get_field
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.logger import init_logger, suppress_logging
+from vllm.lora.asym.config import AsymConfig
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.plugins import load_general_plugins
 from vllm.ray.lazy_utils import is_in_ray_actor, is_ray_initialized
@@ -499,6 +500,7 @@ class EngineArgs:
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     # LoRA fields
     enable_lora: bool = False
+    asym_config: AsymConfig | None = None
     max_loras: int = LoRAConfig.max_loras
     max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
@@ -613,6 +615,8 @@ class EngineArgs:
     fail_on_environ_validation: bool = False
 
     def __post_init__(self):
+        if isinstance(self.asym_config, dict):
+            self.asym_config = AsymConfig(**self.asym_config)
         # support `EngineArgs(compilation_config={...})`
         # without having to manually construct a
         # CompilationConfig object
@@ -1082,6 +1086,7 @@ class EngineArgs:
             action=argparse.BooleanOptionalAction,
             help="If True, enable handling of LoRA adapters.",
         )
+        lora_group.add_argument("--asym-config", **lora_kwargs["asym_config"])
         lora_group.add_argument("--max-loras", **lora_kwargs["max_loras"])
         lora_group.add_argument("--max-lora-rank", **lora_kwargs["max_lora_rank"])
         lora_group.add_argument(
@@ -1769,6 +1774,7 @@ class EngineArgs:
         lora_config = (
             LoRAConfig(
                 max_lora_rank=self.max_lora_rank,
+                asym_config=self.asym_config,
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
                 fully_sharded_loras=self.fully_sharded_loras,
@@ -1779,7 +1785,7 @@ class EngineArgs:
                 if self.max_cpu_loras and self.max_cpu_loras > 0
                 else None,
             )
-            if self.enable_lora
+            if self.enable_lora or (self.asym_config and self.asym_config.mode != "off")
             else None
         )
 

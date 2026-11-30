@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -57,6 +57,9 @@ from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
+if TYPE_CHECKING:
+    from vllm.lora.asym.integration import SchedulerAsym
+
 logger = init_logger(__name__)
 
 
@@ -75,6 +78,7 @@ class Scheduler(SchedulerInterface):
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
+        self.asym: SchedulerAsym | None = None
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
@@ -523,10 +527,27 @@ class Scheduler(SchedulerInterface):
                         self.ec_connector.update_state_after_alloc(request, i)
 
         # Record the LoRAs in scheduled_running_reqs
-        scheduled_loras: set[int] = set()
+        asym = self.asym
+        aged = deque()
+        asym_errors = None
+        if asym is not None:
+            priority, asym_errors = asym.update(
+                self.waiting, self.running, self.requests, len(preempted_reqs)
+            )
+            aged.extend(priority)
+
+        def lora_key(request):
+            assert request.lora_request is not None
+            if asym is not None:
+                combo = request.lora_request.canonical_combo_key()
+                if combo is not None:
+                    return combo
+            return request.lora_request.lora_int_id
+
+        scheduled_loras = set()
         if self.lora_config:
             scheduled_loras = set(
-                req.lora_request.lora_int_id
+                lora_key(req)
                 for req in scheduled_running_reqs
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
@@ -538,11 +559,26 @@ class Scheduler(SchedulerInterface):
             # skipped and put back at the head of the waiting queue later
             skipped_waiting_requests = create_request_queue(self.policy)
 
+            def pop_waiting(request: Request, prioritized: bool) -> Request:
+                if prioritized:
+                    self.waiting.remove_request(request)
+                    return request
+                return self.waiting.pop_request()
+
             while self.waiting and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
                     break
 
-                request = self.waiting.peek_request()
+                prioritized = bool(aged)
+                request = aged.popleft() if prioritized else self.waiting.peek_request()
+                if (
+                    asym is not None
+                    and request.lora_request is not None
+                    and asym.policy.recipe(request.request_id) is None
+                ):
+                    pop_waiting(request, prioritized)
+                    skipped_waiting_requests.prepend_request(request)
+                    continue
                 request_id = request.request_id
 
                 # KVTransfer: skip request if still waiting for remote kvs.
@@ -560,7 +596,7 @@ class Scheduler(SchedulerInterface):
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
                             request_id,
                         )
-                        self.waiting.pop_request()
+                        pop_waiting(request, prioritized)
                         skipped_waiting_requests.prepend_request(request)
                         continue
 
@@ -571,14 +607,14 @@ class Scheduler(SchedulerInterface):
                     if structured_output_req and structured_output_req.grammar:
                         request.status = RequestStatus.WAITING
                     else:
-                        self.waiting.pop_request()
+                        pop_waiting(request, prioritized)
                         skipped_waiting_requests.prepend_request(request)
                         continue
 
                 # Streaming: skip request if still waiting for next streaming req.
                 if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
                     assert not request.streaming_queue
-                    self.waiting.pop_request()
+                    pop_waiting(request, prioritized)
                     skipped_waiting_requests.prepend_request(request)
                     continue
 
@@ -589,11 +625,11 @@ class Scheduler(SchedulerInterface):
                     and request.lora_request
                     and (
                         len(scheduled_loras) == self.lora_config.max_loras
-                        and request.lora_request.lora_int_id not in scheduled_loras
+                        and lora_key(request) not in scheduled_loras
                     )
                 ):
                     # Scheduling would exceed max_loras, skip.
-                    self.waiting.pop_request()
+                    pop_waiting(request, prioritized)
                     skipped_waiting_requests.prepend_request(request)
                     continue
 
@@ -620,7 +656,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
-                            self.waiting.pop_request()
+                            pop_waiting(request, prioritized)
                             skipped_waiting_requests.prepend_request(request)
                             continue
 
@@ -765,7 +801,7 @@ class Scheduler(SchedulerInterface):
 
                 # Request was already popped from self.waiting
                 # unless it was re-added above due to new_blocks being None.
-                request = self.waiting.pop_request()
+                request = pop_waiting(request, prioritized)
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
@@ -786,7 +822,7 @@ class Scheduler(SchedulerInterface):
                     raise RuntimeError(f"Invalid request status: {request.status}")
 
                 if self.lora_config and request.lora_request:
-                    scheduled_loras.add(request.lora_request.lora_int_id)
+                    scheduled_loras.add(lora_key(request))
                 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
                     request_id
                 )
@@ -897,6 +933,10 @@ class Scheduler(SchedulerInterface):
                 scheduler_output
             )
             scheduler_output.kv_connector_metadata = meta
+
+        if asym is not None:
+            scheduler_output.asym_recipes = asym.recipes(num_scheduled_tokens)
+            scheduler_output.asym_errors = asym_errors
 
         # Build the connector meta for ECConnector
         if self.ec_connector is not None:
@@ -1451,6 +1491,22 @@ class Scheduler(SchedulerInterface):
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
                         num_cached_tokens=request.num_cached_tokens,
+                    )
+                )
+
+        if scheduler_output.asym_errors:
+            failed = self.finish_requests(
+                scheduler_output.asym_errors, RequestStatus.FINISHED_ERROR
+            )
+            for request_id, client_index in failed:
+                outputs[client_index].append(
+                    EngineCoreOutput(
+                        request_id=request_id,
+                        new_token_ids=[],
+                        finish_reason=RequestStatus.get_finished_reason(
+                            RequestStatus.FINISHED_ERROR
+                        ),
+                        stop_reason=scheduler_output.asym_errors[request_id],
                     )
                 )
 

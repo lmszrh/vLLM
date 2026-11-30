@@ -151,6 +151,16 @@ class EngineCore:
             log_stats=self.log_stats,
             block_size=scheduler_block_size,
         )
+        lora = vllm_config.lora_config
+        asym_enabled = lora is not None and lora.asym_mode != "off"
+        if asym_enabled:
+            from vllm.lora.asym.integration import SchedulerAsym
+            from vllm.v1.core.sched.scheduler import Scheduler as V1Scheduler
+
+            if not isinstance(self.scheduler, V1Scheduler):
+                raise ValueError("Asym requires the vLLM V1 scheduler")
+            assert lora is not None and lora.asym_config is not None
+            self.scheduler.asym = SchedulerAsym(lora.asym_config, self._asym_prepare)
         self.use_spec_decode = vllm_config.speculative_config is not None
         if self.scheduler.connector is not None:  # type: ignore
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
@@ -207,7 +217,7 @@ class EngineCore:
             init_none_hash(caching_hash_fn)
 
             self.request_block_hasher = get_request_block_hasher(
-                scheduler_block_size, caching_hash_fn
+                scheduler_block_size, caching_hash_fn, asym_enabled=asym_enabled
             )
 
         self.step_fn = (
@@ -533,6 +543,12 @@ class EngineCore:
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         return engine_core_outputs, model_executed
+
+    def _asym_prepare(self, candidates, running, live, preemptions):
+        (result,) = self.model_executor.collective_rpc(
+            "asym_prepare", args=(candidates, running, live, preemptions)
+        )
+        return result
 
     def _process_aborts_queue(self):
         if not self.aborts_queue.empty():
@@ -1197,8 +1213,9 @@ class EngineCoreProc(EngineCore):
             client_idx, call_id, method_name, args = request
             output = UtilityOutput(call_id)
             # Lazily look-up utility method so that failure will be handled/returned.
-            get_result = lambda: (method := getattr(self, method_name)) and method(
-                *self._convert_msgspec_args(method, args)
+            get_result = lambda: (
+                (method := getattr(self, method_name))
+                and method(*self._convert_msgspec_args(method, args))
             )
             enqueue_output = lambda out: self.output_queue.put_nowait(
                 (client_idx, EngineCoreOutputs(utility_output=out))

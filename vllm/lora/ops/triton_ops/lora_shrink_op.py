@@ -136,6 +136,7 @@ def _lora_shrink(
     no_lora_flag_cpu: torch.Tensor,  # shape [1]
     num_active_loras: torch.Tensor,  # CPU tensor [1], number of active LoRAs
     scaling: float,
+    static_grid: bool = False,
 ) -> None:
     """
     Args:
@@ -164,7 +165,7 @@ def _lora_shrink(
     """
 
     assert no_lora_flag_cpu.numel() == 1
-    if no_lora_flag_cpu.item():
+    if not static_grid and no_lora_flag_cpu.item():
         # None of the inputs require LoRA.
         return
 
@@ -218,7 +219,7 @@ def _lora_shrink(
     grid = (
         SPLIT_K * triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),
         NUM_SLICES,
-        num_active_loras.item(),
+        lora_ids.size(0) if static_grid else num_active_loras.item(),
     )
     # We disable PDL temporarily because LoRA kernels are not launching back-to-back,
     # making PDL invalid and affecting the kernel performance.
@@ -272,6 +273,7 @@ def _lora_shrink_fake(
     no_lora_flag_cpu: torch.Tensor,
     num_active_loras: torch.Tensor,  # CPU tensor [1], number of active LoRAs
     scaling: float,
+    static_grid: bool = False,
 ) -> None:
     return
 

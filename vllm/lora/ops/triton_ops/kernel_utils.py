@@ -186,7 +186,7 @@ def do_expand_kernel(
     )
     b_ptr = (
         cur_lora_ptr
-        + cur_lora_d0_stride * lora_index
+        + cur_lora_d0_stride * lora_index.to(tl.int64)
         + offset_k[:, None] * cur_lora_d2_stride
         + rbn[None, :] * cur_lora_d1_stride
     )

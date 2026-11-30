@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -9,6 +10,7 @@ from typing_extensions import Self
 
 from vllm.config.utils import config
 from vllm.logger import init_logger
+from vllm.lora.asym.config import AsymConfig, AsymMode
 from vllm.utils.hashing import safe_hash
 
 if TYPE_CHECKING:
@@ -66,6 +68,13 @@ class LoRAConfig:
     memory usage. Only takes effect when cudagraph_specialize_lora is True.
     """
 
+    asym_config: AsymConfig | None = None
+    """Optional Shared-A LoRA serving configuration."""
+
+    @property
+    def asym_mode(self) -> AsymMode:
+        return self.asym_config.mode if self.asym_config else "off"
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -85,6 +94,15 @@ class LoRAConfig:
         factors.append(self.lora_dtype)
         factors.append(self.enable_tower_connector_lora)
 
+        if self.asym_config is not None and self.asym_mode != "off":
+            factors.extend(
+                (
+                    self.asym_mode,
+                    self.asym_config.b_cache_slots,
+                    self.asym_config.b_direct_max_m,
+                )
+            )
+
         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
         return hash_str
 
@@ -97,6 +115,13 @@ class LoRAConfig:
                 f"max_cpu_loras ({self.max_cpu_loras}) must be >= "
                 f"max_loras ({self.max_loras})."
             )
+
+        if (
+            self.asym_config is not None
+            and self.asym_mode != "off"
+            and self.asym_config.b_cache_slots is None
+        ):
+            self.asym_config = replace(self.asym_config, b_cache_slots=self.max_loras)
 
         return self
 

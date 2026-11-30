@@ -81,9 +81,10 @@ class LoRAModel:
         model_vocab_size: int | None = None,
         weights_mapper: WeightsMapper | None = None,
         skip_prefixes: list[str] | None = None,
+        pin_weights: bool = True,
     ) -> "LoRAModel":
         """Create a LoRAModel from a dictionary of tensors."""
-        pin_memory = str(device) == "cpu" and is_pin_memory_available()
+        pin_memory = pin_weights and str(device) == "cpu" and is_pin_memory_available()
         loras: dict[str, LoRALayerWeights] = {}
         for tensor_name, tensor in tensors.items():
             if is_base_embeddding_weights(tensor_name):
@@ -134,6 +135,7 @@ class LoRAModel:
         weights_mapper: WeightsMapper | None = None,
         tensorizer_config_dict: dict | None = None,
         skip_prefixes: list[str] | None = None,
+        pin_weights: bool = True,
     ) -> "LoRAModel":
         """Create a LoRAModel from a local checkpoint.
 
@@ -240,4 +242,5 @@ class LoRAModel:
             model_vocab_size=model_vocab_size,
             weights_mapper=weights_mapper,
             skip_prefixes=skip_prefixes,
+            **({"pin_weights": False} if not pin_weights else {}),
         )

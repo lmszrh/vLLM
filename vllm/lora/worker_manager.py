@@ -117,6 +117,8 @@ class WorkerLoRAManager:
             # Get model-defined prefixes to skip during LoRA loading.
             lora_skip_prefixes = getattr(model, "lora_skip_prefixes", None)
 
+            # Asym pins the complete B slab after normalizing its PEFT factors.
+            asym_load = self.lora_config.asym_mode != "off"
             lora = self._lora_model_cls.from_local_checkpoint(
                 lora_path,
                 expected_lora_modules,
@@ -128,6 +130,7 @@ class WorkerLoRAManager:
                 tensorizer_config_dict=lora_request.tensorizer_config_dict,
                 weights_mapper=hf_to_vllm_mapper,
                 skip_prefixes=lora_skip_prefixes,
+                **({"pin_weights": False} if asym_load else {}),
             )
 
         except FileNotFoundError as e:

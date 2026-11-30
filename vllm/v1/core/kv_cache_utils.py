@@ -562,6 +562,8 @@ def hash_block_tokens(
 def get_request_block_hasher(
     block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
+    *,
+    asym_enabled: bool = False,
 ) -> Callable[[Request], list[BlockHash]]:
     """
     Returns a function which computes the list of un-computed block hashes
@@ -574,6 +576,10 @@ def get_request_block_hasher(
         if start_token_idx + block_size > num_tokens:
             # Early stop when there no new full blocks created.
             return []
+
+        asym_identity = None
+        if asym_enabled and (lora := request.lora_request) is not None:
+            asym_identity = lora.canonical_combo_key() or lora.lora_int_id
 
         curr_mm_idx = 0
         if start_token_idx > 0:
@@ -597,6 +603,9 @@ def get_request_block_hasher(
             extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
                 request, start_token_idx, end_token_idx, curr_mm_idx
             )
+
+            if asym_identity is not None:
+                extra_keys = (*(extra_keys or ()), ("asym", asym_identity))
 
             # Compute the hash of the current block
             block_tokens = request.all_token_ids[start_token_idx:end_token_idx]

@@ -164,6 +164,11 @@ class InputProcessor:
                 f"Got lora_request {lora_request} but LoRA is not enabled!"
             )
 
+        if (
+            lora_request.composite_lora_ids is not None
+            and self.lora_config.asym_mode == "off"
+        ):
+            raise ValueError("Composite LoRA requests require Asym")
         if self.tokenizer is not None:
             logger.warning_once(
                 "vLLM has deprecated support for supporting different "
