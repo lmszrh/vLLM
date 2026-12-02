@@ -132,6 +132,8 @@ class AsymCacheManager:
         return self._combo_hits.count(key, self._clock())
 
     def _eviction_order(self, entry: CacheEntry, now: float) -> tuple[float, int, int]:
+        if entry.ephemeral:
+            return -1.0, entry.last_used, entry.slot
         value = 0.0
         if self.eviction_policy == "value":
             if isinstance(entry.key, int):
@@ -160,25 +162,21 @@ class AsymCacheManager:
             if key in self._entries:
                 continue
             ephemeral = self._ephemeral(key, now, force_persistent)
-            slots = self._ephemeral_slots if ephemeral else self._persistent
+            slots = sorted(self._persistent)
+            if ephemeral:
+                slots = sorted(self._ephemeral_slots) + slots
             free = next(
-                (
-                    s
-                    for s in sorted(slots)
-                    if s not in self._owners and s not in claimed
-                ),
+                (s for s in slots if s not in self._owners and s not in claimed),
                 None,
             )
             if free is not None:
                 assignments.append(_Assignment(key, free, ephemeral, None))
                 claimed.add(free)
                 continue
-            if ephemeral:
-                return None
             candidates = (
                 entry
                 for entry in self._entries.values()
-                if not entry.ephemeral
+                if entry.slot in self._persistent
                 and not entry.pins
                 and entry.key not in protected
                 and entry.slot not in claimed
@@ -190,7 +188,7 @@ class AsymCacheManager:
             )
             if victim is None:
                 return None
-            assignments.append(_Assignment(key, victim.slot, False, victim.key))
+            assignments.append(_Assignment(key, victim.slot, ephemeral, victim.key))
             claimed.add(victim.slot)
         return assignments
 
@@ -265,13 +263,21 @@ class AsymCacheManager:
     def _promote(self, entry: CacheEntry) -> bool:
         # Swap the physical slot roles. Promotion preserves the data in
         # place and keeps the original sizes of both regions.
+        if entry.slot in self._persistent:
+            entry.ephemeral = False
+            self._touch(entry)
+            return True
         free = self._persistent.difference(self._owners)
         if free:
             swap_slot = min(free)
         else:
             now = self._clock()
             victim = min(
-                (e for e in self._entries.values() if not e.ephemeral and not e.pins),
+                (
+                    e
+                    for e in self._entries.values()
+                    if e.slot in self._persistent and not e.pins
+                ),
                 key=lambda e: self._eviction_order(e, now),
                 default=None,
             )

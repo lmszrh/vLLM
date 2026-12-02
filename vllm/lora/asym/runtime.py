@@ -496,8 +496,7 @@ class AsymWorkerRuntime:
         available: int | None = None,
     ) -> tuple[dict[str, Recipe], dict[str, str]]:
         self.metrics.add("preemptions", preemptions)
-        candidate_ids = {request_id for request_id, _, _ in candidates}
-        for request_id in self._bindings.keys() - (running | candidate_ids):
+        for request_id in self._bindings.keys() - (live | running):
             self._release(request_id)
         self._observed.intersection_update(live)
         self._dedup.intersection_update(live)
@@ -588,17 +587,30 @@ class AsymWorkerRuntime:
             if request_id in self._bindings
             for key in self._bindings[request_id].keys
         }
-        selected = lag_order(
-            valid,
-            set(self._ready),
+        retained = []
+        fresh = []
+        for candidate, atoms in valid:
+            if candidate[0] in self._bindings:
+                retained.append(candidate)
+                active.update(self._bindings[candidate[0]].keys)
+            else:
+                fresh.append((candidate, atoms))
+
+        budget = self.slot_count if available is None else max(available, 0)
+        selected = retained[:budget]
+        return selected + lag_order(
+            fresh,
+            set(self._ready) | set(self._preparing),
             active,
             self.slot_count,
-            self.slot_count if available is None else available,
+            budget - len(selected),
         )
-        retained = running | {candidate[0] for candidate in selected}
-        for request_id in self._bindings.keys() - retained:
-            self._release(request_id)
-        return selected
+
+    def bound_requests(self) -> set[str]:
+        return set(self._bindings)
+
+    def has_pending_sync(self) -> bool:
+        return bool(self._jobs or self._retiring)
 
     def asym_reset_state(self) -> None:
         self.prep.asym_reset_state()

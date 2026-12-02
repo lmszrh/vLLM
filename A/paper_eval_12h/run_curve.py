@@ -7,18 +7,20 @@
 import argparse
 import json
 import math
+import os
+import shutil
 import statistics
 import time
 from pathlib import Path
 
-from common import HERE, TIMEOUT, adapter_paths, atomic_json, merge_concat, slo
+from common import TIMEOUT, adapter_paths, atomic_json, merge_concat, slo
 
 
 def open_loop(engine, requests, params, loras):
     """Bill latency from the scheduled arrival, including injector delay."""
     start = time.monotonic()
     wall_start = time.time()
-    output_queue = engine.engine_core.outputs_queue
+    output_queue = getattr(engine.engine_core, "outputs_queue", None)
     injection_lag = {}
     first = {}
     completed = {}
@@ -45,7 +47,12 @@ def open_loop(engine, requests, params, loras):
             next_request += 1
         # The output queue has one consumer. Never block on decode while a
         # separate EngineCore process continues to advance the GPU.
-        if output_queue.empty():
+        has_output = (
+            not output_queue.empty()
+            if output_queue is not None
+            else engine.has_unfinished_requests()
+        )
+        if not has_output:
             delay = 0.001
             if next_request < len(requests):
                 deadline = start + requests[next_request]["arrival_offset_s"]
@@ -143,7 +150,10 @@ def make_engine(curve, model, paths):
         asym_config=config,
         skip_tokenizer_init=True,
     )
-    return LLMEngine.from_engine_args(args, enable_multiprocessing=True)
+    return LLMEngine.from_engine_args(
+        args,
+        enable_multiprocessing=os.getenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1") == "1",
+    )
 
 
 def run_point(engine, curve, point, paths, concat_pool):
@@ -187,14 +197,35 @@ def run_point(engine, curve, point, paths, concat_pool):
         loras.append(lora)
     has_asym = mode not in {"off", "no_lora", "vllm_concat"}
     if has_asym:
-        engine.collective_rpc("asym_reset_state")
+        (reset,) = engine.collective_rpc("asym_reset_state")
+        if curve.get("canary") and any(reset.values()):
+            raise RuntimeError(f"Asym reset left runtime state: {reset}")
+    prewarm_adapters = curve.get("prewarm_adapters", 0)
+    if prewarm_adapters and mode != "no_lora":
+        warm_rows = [
+            {"arrival_offset_s": 0.0, "prompt_token_ids": [256], "max_tokens": 1}
+            for _ in range(prewarm_adapters)
+        ]
+        warm_params = [
+            SamplingParams(max_tokens=1, ignore_eos=True, detokenize=False)
+            for _ in warm_rows
+        ]
+        warm_loras = [
+            LoRARequest(str(atom), atom, paths[atom])
+            for atom in range(1, prewarm_adapters + 1)
+        ]
+        open_loop(engine, warm_rows, warm_params, warm_loras)
     engine.collective_rpc("asym_eval_observer", args=(True,))
     measured, duration = open_loop(engine, rows, params, loras)
     (observer,) = engine.collective_rpc("asym_eval_observer")
     metrics = engine.collective_rpc("asym_metrics")[0] if has_asym else {}
+    (transfer,) = engine.collective_rpc("asym_eval_transfer")
     return dict(
         summarize(measured, duration, point["cap"]),
-        **(observer | metrics),
+        **(observer | metrics | transfer),
+        completed=len(measured),
+        runner_pid=os.getpid(),
+        total_output_tokens=sum(row["output_tokens"] for row in measured),
         cuda_graph_verified=observer["cuda_graph_replays"] > 0,
         request_results=measured,
     )
@@ -210,12 +241,11 @@ def main():
     paths = adapter_paths(args.pool)
     engine = None
     for point in curve["points"]:
+        concat_pool = Path(point["output"]).with_suffix(".concat_pool")
         try:
             if engine is None:
                 engine = make_engine(curve, args.model, paths)
-            result = run_point(
-                engine, curve, point, paths, HERE / "results/concat_pool"
-            )
+            result = run_point(engine, curve, point, paths, concat_pool)
             status = "OK"
         except Exception as error:
             kind = type(error).__name__
@@ -227,6 +257,9 @@ def main():
                 else "ERROR"
             )
             result = {"error": str(error), "exception": kind}
+        finally:
+            if curve["mode"] == "vllm_concat" and concat_pool.exists():
+                shutil.rmtree(concat_pool)
         atomic_json(
             point["output"],
             dict(

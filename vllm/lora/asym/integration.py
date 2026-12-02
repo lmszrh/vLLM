@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 Prepare = Callable[
     [list[tuple[str, "LoRARequest", bool]], set[str], set[str], int, int],
-    tuple[dict[str, BRecipe], dict[str, str]],
+    tuple[dict[str, BRecipe], dict[str, str], bool, set[str]],
 ]
 
 
@@ -67,10 +67,18 @@ class SchedulerAsym:
         self.prepare = prepare
         self._known: set[str] = set()
         self._lag = config.mode == "dymerge_lag"
+        self._worker_pending = False
+        self._worker_bindings: set[str] = set()
+        self.deferred_preemptions = 0
+        self._lag_ready: tuple[str, ...] = ()
 
     def asym_reset_state(self) -> None:
         self.policy.forget(self._known)
         self._known.clear()
+        self._worker_pending = False
+        self._lag_ready = ()
+        self._worker_bindings.clear()
+        self.deferred_preemptions = 0
 
     def update(
         self,
@@ -99,8 +107,13 @@ class SchedulerAsym:
         self._known.difference_update(finished)
         self._known.update(waiting_by_id)
         self._known.update(running_ids)
-        if not self._known and not finished and not preemptions:
-            return [], {}
+        self.deferred_preemptions += preemptions
+        needs_reclaim = bool(self._worker_bindings.difference(live))
+        needs_preparation = any(
+            self.policy.recipe(key) is None for key in waiting_by_id
+        )
+        if not (needs_preparation or needs_reclaim or self._worker_pending):
+            return self.ready_waiting(waiting_by_id), {}
 
         ordered = list(waiting_by_id.values())
         if self._lag:
@@ -116,23 +129,30 @@ class SchedulerAsym:
             },
             bounded=False,
         )
-        ready, errors = self.prepare(
+        ready, errors, self._worker_pending, self._worker_bindings = self.prepare(
             candidates,
             running_ids,
             self._known,
-            preemptions,
+            self.deferred_preemptions,
             max_running - len(running),
         )
+        self.deferred_preemptions = 0
         self.policy.update_ready(ready)
         if self._lag:
-            return [waiting_by_id[key] for key in ready if key in waiting_by_id], errors
-        aged = [
+            self._lag_ready = tuple(ready)
+        return self.ready_waiting(waiting_by_id), errors
+
+    def ready_waiting(self, waiting_by_id: dict[str, "Request"]) -> list["Request"]:
+        if self._lag:
+            return [
+                waiting_by_id[key] for key in self._lag_ready if key in waiting_by_id
+            ]
+        return [
             waiting_by_id[request_id]
             for request_id in self.policy.prioritize(waiting_by_id)
             if self.policy.recipe(request_id) is not None
             and self.policy.aged(request_id)
         ]
-        return aged, errors
 
     def recipes(self, scheduled: Iterable[str]) -> dict[str, BRecipe]:
         return {

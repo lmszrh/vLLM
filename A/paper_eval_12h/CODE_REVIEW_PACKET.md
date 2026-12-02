@@ -5,11 +5,27 @@
 基线为本地恢复的 vLLM v0.17.0 Asym 分支，HEAD 为 `f945cd850`。下表纳入新增文件，排除报告自身。默认 `mode=off` 保持原生调度与推理分支；论文观测器和图重放计数通过显式 RPC 打开。CPU 已验证原生 LoRA 配置哈希回归，CUDA 上的等价性仍待实机验证。
 
 ```text
-
+ A/paper_eval_12h/bench_exec_l2cold.py | 228 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ A/paper_eval_12h/common.py            | 150 ++++++++++++++++++++++++++++++++++++++-
+ A/paper_eval_12h/plot_all.py          |  28 ++++----
+ A/paper_eval_12h/run_all.py           | 406 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--------------
+ A/paper_eval_12h/run_curve.py         |  51 ++++++++++---
+ tests/lora/test_asym_unit.py          | 196 ++++++++++++++++++++++++++++++++++++++++++++------
+ vllm/compilation/counter.py           |   2 +
+ vllm/lora/asym/cache_manager.py       |  28 +++++---
+ vllm/lora/asym/integration.py         |  36 +++++++---
+ vllm/lora/asym/runtime.py             |  32 ++++++---
+ vllm/lora/model_manager.py            |  16 +++++
+ vllm/v1/engine/core.py                |   2 +
+ vllm/v1/worker/gpu_worker.py          |  29 +++++++-
+ 13 files changed, 1071 insertions(+), 133 deletions(-)
 ```
 
 ## 2. 核心机制实现摘要与完整源码
 
+- 本轮修复了空闲准备 RPC 和等待绑定撤销。16 槽、256 个适配器、256 条请求的两种共享 A 模式均发生 128 次 B 上传，与标准 LRU 一致。8 个瞬态槽占满后可借用持久槽，20 个冷组合全部预约成功。
+- LAG 将在途原子计入驻留集合并保留已有绑定。E1a 预热 64 个适配器后仅重置指标，正式窗口用零 B H2D 红线核对。
+- Concat 每点清理临时文件，rank-128 只实测 E3b 首点。E6 复用 17 个 seed0 结果。Canary 覆盖 7 种模式、两种客户端及每个引擎两个 RPS 点。CPU 模拟验证四条红线与连续失败熔断。CUDA Graph 重放、实机零换入与 OOM 仍待 GPU 验证。
 - 已驻留候选直接进入本轮就绪集合，`prefetch_window` 仅约束冷准备。CPU-Full、GPU-Full 和 Ours 共用后台线程、准备流及事件查询。普通队列和已有 vLLM 并发预算仍决定最终入批。
 - Dense 在各投影之间以连续视图共享物理 A，用一次带预分配输出的 GEMM 计算 Z。小批用与 Aug 相同的 Direct B 核，大批复用原生 grouped Expand。
 - 依据 DyMerge-LoRA §4.2 Algorithm 1，超阈值 FIFO，普通请求按新增缺失原子数贪心。BAM 额外检查活跃及拟入批原子总容量，未 pin 的驻留对象可按 LRU 驱逐。执行复用本仓的 Shared-A 多 B 实现，评测标识为 `dymerge_lag`。
@@ -169,6 +185,72 @@ def _direct_b(
 
 ### LAG 贪心、容量限制和申请回滚
 
+`vllm/lora/asym/integration.py::SchedulerAsym.update`
+
+```python
+    def update(
+        self,
+        waiting: Iterable["Request"],
+        running: Iterable["Request"],
+        live: dict[str, "Request"],
+        preemptions: int,
+        max_running: int,
+    ) -> tuple[list["Request"], dict[str, str]]:
+        from vllm.v1.request import RequestStatus
+
+        running = tuple(running)
+        waiting_by_id = {
+            request.request_id: request
+            for request in waiting
+            if request.lora_request is not None
+            and request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+        }
+        running_ids = {
+            request.request_id
+            for request in running
+            if request.lora_request is not None
+        }
+        finished = self._known.difference(live)
+        self.policy.forget(finished)
+        self._known.difference_update(finished)
+        self._known.update(waiting_by_id)
+        self._known.update(running_ids)
+        self.deferred_preemptions += preemptions
+        needs_reclaim = bool(self._worker_bindings.difference(live))
+        needs_preparation = any(
+            self.policy.recipe(key) is None for key in waiting_by_id
+        )
+        if not (needs_preparation or needs_reclaim or self._worker_pending):
+            return self.ready_waiting(waiting_by_id), {}
+
+        ordered = list(waiting_by_id.values())
+        if self._lag:
+            ordered.sort(key=lambda request: request.arrival_time)
+        now = time.monotonic()
+        wall_to_monotonic = now - time.time()
+        candidates = self.policy.select(
+            ((request.request_id, request.lora_request) for request in ordered),
+            now=now,
+            include_ready=True,
+            arrivals={
+                r.request_id: r.arrival_time + wall_to_monotonic for r in ordered
+            },
+            bounded=False,
+        )
+        ready, errors, self._worker_pending, self._worker_bindings = self.prepare(
+            candidates,
+            running_ids,
+            self._known,
+            self.deferred_preemptions,
+            max_running - len(running),
+        )
+        self.deferred_preemptions = 0
+        self.policy.update_ready(ready)
+        if self._lag:
+            self._lag_ready = tuple(ready)
+        return self.ready_waiting(waiting_by_id), errors
+```
+
 `vllm/lora/asym/scheduler_ext.py::lag_order`
 
 ```python
@@ -230,17 +312,24 @@ def lag_order(
             if request_id in self._bindings
             for key in self._bindings[request_id].keys
         }
-        selected = lag_order(
-            valid,
-            set(self._ready),
+        retained = []
+        fresh = []
+        for candidate, atoms in valid:
+            if candidate[0] in self._bindings:
+                retained.append(candidate)
+                active.update(self._bindings[candidate[0]].keys)
+            else:
+                fresh.append((candidate, atoms))
+
+        budget = self.slot_count if available is None else max(available, 0)
+        selected = retained[:budget]
+        return selected + lag_order(
+            fresh,
+            set(self._ready) | set(self._preparing),
             active,
             self.slot_count,
-            self.slot_count if available is None else available,
+            budget - len(selected),
         )
-        retained = running | {candidate[0] for candidate in selected}
-        for request_id in self._bindings.keys() - retained:
-            self._release(request_id)
-        return selected
 ```
 
 `vllm/lora/asym/runtime.py::AsymWorkerRuntime._start_atomic`
@@ -285,25 +374,21 @@ def lag_order(
             if key in self._entries:
                 continue
             ephemeral = self._ephemeral(key, now, force_persistent)
-            slots = self._ephemeral_slots if ephemeral else self._persistent
+            slots = sorted(self._persistent)
+            if ephemeral:
+                slots = sorted(self._ephemeral_slots) + slots
             free = next(
-                (
-                    s
-                    for s in sorted(slots)
-                    if s not in self._owners and s not in claimed
-                ),
+                (s for s in slots if s not in self._owners and s not in claimed),
                 None,
             )
             if free is not None:
                 assignments.append(_Assignment(key, free, ephemeral, None))
                 claimed.add(free)
                 continue
-            if ephemeral:
-                return None
             candidates = (
                 entry
                 for entry in self._entries.values()
-                if not entry.ephemeral
+                if entry.slot in self._persistent
                 and not entry.pins
                 and entry.key not in protected
                 and entry.slot not in claimed
@@ -315,7 +400,7 @@ def lag_order(
             )
             if victim is None:
                 return None
-            assignments.append(_Assignment(key, victim.slot, False, victim.key))
+            assignments.append(_Assignment(key, victim.slot, ephemeral, victim.key))
             claimed.add(victim.slot)
         return assignments
 ```
@@ -362,8 +447,7 @@ def lag_order(
         available: int | None = None,
     ) -> tuple[dict[str, Recipe], dict[str, str]]:
         self.metrics.add("preemptions", preemptions)
-        candidate_ids = {request_id for request_id, _, _ in candidates}
-        for request_id in self._bindings.keys() - (running | candidate_ids):
+        for request_id in self._bindings.keys() - (live | running):
             self._release(request_id)
         self._observed.intersection_update(live)
         self._dedup.intersection_update(live)
@@ -470,6 +554,8 @@ def lag_order(
             (metrics,) = self.model_executor.collective_rpc(
                 method, timeout, args, kwargs
             )
+            if asym := getattr(self.scheduler, "asym", None):
+                metrics["preemptions"] += asym.deferred_preemptions
             if observer := getattr(self, "_asym_eval_observer", None):
                 summary = observer.snapshot()
                 sync_wait = metrics["prep_exposed_wait_ms"]
@@ -498,8 +584,14 @@ def lag_order(
     def asym_reset_state(self):
         from vllm.compilation.counter import compilation_counter
 
-        self.model_runner.asym_runtime.asym_reset_state()
+        runtime = self.model_runner.asym_runtime
+        runtime.asym_reset_state()
         compilation_counter.num_cudagraph_replays = 0
+        return {
+            "bindings": len(runtime.bound_requests()),
+            "pending": runtime.has_pending_sync(),
+            "resident_slots": len(runtime.cache.snapshot()),
+        }
 ```
 
 `vllm/lora/asym/integration.py::SchedulerAsym.asym_reset_state`
@@ -508,6 +600,10 @@ def lag_order(
     def asym_reset_state(self) -> None:
         self.policy.forget(self._known)
         self._known.clear()
+        self._worker_pending = False
+        self._lag_ready = ()
+        self._worker_bindings.clear()
+        self.deferred_preemptions = 0
 ```
 
 `vllm/lora/asym/runtime.py::AsymWorkerRuntime.asym_reset_state`
@@ -576,7 +672,7 @@ def open_loop(engine, requests, params, loras):
     """Bill latency from the scheduled arrival, including injector delay."""
     start = time.monotonic()
     wall_start = time.time()
-    output_queue = engine.engine_core.outputs_queue
+    output_queue = getattr(engine.engine_core, "outputs_queue", None)
     injection_lag = {}
     first = {}
     completed = {}
@@ -603,7 +699,12 @@ def open_loop(engine, requests, params, loras):
             next_request += 1
         # The output queue has one consumer. Never block on decode while a
         # separate EngineCore process continues to advance the GPU.
-        if output_queue.empty():
+        has_output = (
+            not output_queue.empty()
+            if output_queue is not None
+            else engine.has_unfinished_requests()
+        )
+        if not has_output:
             delay = 0.001
             if next_request < len(requests):
                 deadline = start + requests[next_request]["arrival_offset_s"]
@@ -708,16 +809,124 @@ def run_point(engine, curve, point, paths, concat_pool):
         loras.append(lora)
     has_asym = mode not in {"off", "no_lora", "vllm_concat"}
     if has_asym:
-        engine.collective_rpc("asym_reset_state")
+        (reset,) = engine.collective_rpc("asym_reset_state")
+        if curve.get("canary") and any(reset.values()):
+            raise RuntimeError(f"Asym reset left runtime state: {reset}")
+    prewarm_adapters = curve.get("prewarm_adapters", 0)
+    if prewarm_adapters and mode != "no_lora":
+        warm_rows = [
+            {"arrival_offset_s": 0.0, "prompt_token_ids": [256], "max_tokens": 1}
+            for _ in range(prewarm_adapters)
+        ]
+        warm_params = [
+            SamplingParams(max_tokens=1, ignore_eos=True, detokenize=False)
+            for _ in warm_rows
+        ]
+        warm_loras = [
+            LoRARequest(str(atom), atom, paths[atom])
+            for atom in range(1, prewarm_adapters + 1)
+        ]
+        open_loop(engine, warm_rows, warm_params, warm_loras)
     engine.collective_rpc("asym_eval_observer", args=(True,))
     measured, duration = open_loop(engine, rows, params, loras)
     (observer,) = engine.collective_rpc("asym_eval_observer")
     metrics = engine.collective_rpc("asym_metrics")[0] if has_asym else {}
+    (transfer,) = engine.collective_rpc("asym_eval_transfer")
     return dict(
         summarize(measured, duration, point["cap"]),
-        **(observer | metrics),
+        **(observer | metrics | transfer),
+        completed=len(measured),
+        runner_pid=os.getpid(),
+        total_output_tokens=sum(row["output_tokens"] for row in measured),
         cuda_graph_verified=observer["cuda_graph_replays"] > 0,
         request_results=measured,
+    )
+```
+
+`A/paper_eval_12h/run_all.py::Supervisor.record`
+
+```python
+    def record(self, curve, point, result):
+        status = result["status"]
+        alert = None
+        if status == "OK":
+            if not result.get("cuda_graph_verified"):
+                alert = "CUDA Graph replay not verified"
+            elif result.get("completed") != point["count"]:
+                alert = "Completed request count differs from N"
+            elif result.get("total_output_tokens") != expected_tokens(point["trace"]):
+                alert = "Output token count differs from the workload budget"
+            else:
+                uploaded = result.get("h2d_b_bytes")
+                slot_bytes = result.get("b_slot_bytes")
+                factor = (
+                    point["k"] + 1
+                    if curve["mode"] in {"gpu_full", "ours"}
+                    else (point["k"] if curve["mode"] == "dymerge_lag" else 1)
+                )
+                if (
+                    uploaded is None
+                    or slot_bytes is None
+                    or uploaded < 0
+                    or slot_bytes < 0
+                ):
+                    alert = "H2D counters are missing or invalid"
+                else:
+                    attempts = (point["count"] * factor * 115 + 99) // 100
+                    limit = (
+                        0 if curve.get("prewarm_adapters") else attempts * slot_bytes
+                    )
+                    if uploaded > limit:
+                        alert = f"B H2D over budget ({uploaded} > {limit} bytes)"
+            if alert is None and curve.get("canary"):
+                pid = result.get("runner_pid")
+                key = (curve["method"], curve["multiprocessing"])
+                previous = self.canary_pids.setdefault(key, pid)
+                if pid is None or pid != previous:
+                    alert = "Canary did not reuse a single engine process"
+            self.failures = 0
+        elif status == "OOM" and point.get("oom_probe"):
+            self.failures = 0
+        elif status not in {"REUSED_OOM", "SKIPPED_PROBE_SUCCEEDED"}:
+            self.failures += 1
+            if self.failures >= 2:
+                alert = "Two consecutive unexpected failures"
+
+        label = f"{curve['experiment']} {curve['method']} {point['file']}"
+        with (self.results / "progress.log").open("a") as log:
+            log.write(
+                f"{status} {label} completed={result.get('completed', '-')} "
+                f"h2d={result.get('h2d_b_bytes', '-')} "
+                f"graph={result.get('cuda_graph_verified', '-')} "
+                f"{alert or ''}\n"
+            )
+        if alert:
+            self.stop(f"{label}: {alert}")
+```
+
+`A/paper_eval_12h/run_all.py::reuse_point`
+
+```python
+def reuse_point(point, descriptor):
+    source = Path(point.get("reuse_result") or point["reuse_oom"])
+    if not source.is_file():
+        raise ValueError(f"Run the source point before reusing it: {source}")
+    result = json.loads(source.read_text())
+    if "reuse_result" in point:
+        expected_oom = result["status"] == "OOM" and result["point"].get("oom_probe")
+        result.update(curve=descriptor, point=point, reused_from=str(source))
+        if expected_oom:
+            result["status"] = "REUSED_OOM"
+        return result
+    source_status = result["status"]
+    if not result["point"].get("oom_probe") or source_status not in {"OOM", "OK"}:
+        raise ValueError(f"OOM probe must complete or report OOM: {source}")
+    return dict(
+        status="REUSED_OOM" if source_status == "OOM" else "SKIPPED_PROBE_SUCCEEDED",
+        point=point,
+        curve=descriptor,
+        reused_from=str(source),
+        measured_status=source_status,
     )
 ```
 
@@ -753,32 +962,36 @@ rootdir: /workspace/work/vllm-v0.17.0
 configfile: pyproject.toml
 plugins: asyncio-1.5.0, anyio-4.16.0, forked-1.7.5
 asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
-collecting ... collected 24 items
+collecting ... collected 28 items
 
-tests/lora/test_asym_unit.py::test_asym_source_syntax PASSED             [  4%]
-tests/lora/test_asym_unit.py::test_asym_off_keeps_native_lora_config PASSED [  8%]
-tests/lora/test_asym_unit.py::test_combo_key_and_legacy_request_msgpack PASSED [ 12%]
-tests/lora/test_asym_unit.py::test_host_bank_preserves_contiguous_slices PASSED [ 16%]
-tests/lora/test_asym_unit.py::test_weighted_bf16_merge[weights0-torch] PASSED [ 20%]
-tests/lora/test_asym_unit.py::test_weighted_bf16_merge[weights0-cpp-openmp] PASSED [ 25%]
-tests/lora/test_asym_unit.py::test_weighted_bf16_merge[weights1-torch] PASSED [ 29%]
-tests/lora/test_asym_unit.py::test_weighted_bf16_merge[weights1-cpp-openmp] PASSED [ 33%]
-tests/lora/test_asym_unit.py::test_cache_bypass_and_pin_keep_atom_resident PASSED [ 37%]
-tests/lora/test_asym_unit.py::test_cache_value_eviction_and_promotion PASSED [ 41%]
-tests/lora/test_asym_unit.py::test_cost_model_crossovers[2] PASSED       [ 45%]
-tests/lora/test_asym_unit.py::test_cost_model_crossovers[3] PASSED       [ 50%]
-tests/lora/test_asym_unit.py::test_cost_model_crossovers[4] PASSED       [ 54%]
-tests/lora/test_asym_unit.py::test_cost_model_crossovers[6] PASSED       [ 58%]
-tests/lora/test_asym_unit.py::test_cost_model_crossovers[8] PASSED       [ 62%]
-tests/lora/test_asym_unit.py::test_async_prep_deduplicates_until_event_ready PASSED [ 66%]
-tests/lora/test_asym_unit.py::test_scheduler_prefers_ready_and_ages_cold PASSED [ 70%]
-tests/lora/test_asym_unit.py::test_scheduler_worker_payload_uses_msgpack_values PASSED [ 75%]
-tests/lora/test_asym_unit.py::test_asym_worker_holds_slots_until_compute_retires PASSED [ 79%]
-tests/lora/test_asym_unit.py::test_in_flight_combo_promotes_after_last_pin PASSED [ 83%]
-tests/lora/test_asym_unit.py::test_asym_custom_op_fake_impls PASSED      [ 87%]
-tests/lora/test_asym_unit.py::test_dymerge_lag_fifo_capacity_and_greedy PASSED [ 91%]
-tests/lora/test_asym_unit.py::test_asym_atomic_reservation_and_reset PASSED [ 95%]
-tests/lora/test_asym_unit.py::test_dense_projection_uses_shared_workspace PASSED [100%]
+tests/lora/test_asym_unit.py::test_asym_source_syntax PASSED             [  3%]
+tests/lora/test_asym_unit.py::test_asym_off_keeps_native_lora_config PASSED [  7%]
+tests/lora/test_asym_unit.py::test_combo_key_and_legacy_request_msgpack PASSED [ 10%]
+tests/lora/test_asym_unit.py::test_host_bank_preserves_contiguous_slices PASSED [ 14%]
+tests/lora/test_asym_unit.py::test_weighted_bf16_merge[weights0-torch] PASSED [ 17%]
+tests/lora/test_asym_unit.py::test_weighted_bf16_merge[weights0-cpp-openmp] PASSED [ 21%]
+tests/lora/test_asym_unit.py::test_weighted_bf16_merge[weights1-torch] PASSED [ 25%]
+tests/lora/test_asym_unit.py::test_weighted_bf16_merge[weights1-cpp-openmp] PASSED [ 28%]
+tests/lora/test_asym_unit.py::test_cache_bypass_and_pin_keep_atom_resident PASSED [ 32%]
+tests/lora/test_asym_unit.py::test_cache_value_eviction_and_promotion PASSED [ 35%]
+tests/lora/test_asym_unit.py::test_cost_model_crossovers[2] PASSED       [ 39%]
+tests/lora/test_asym_unit.py::test_cost_model_crossovers[3] PASSED       [ 42%]
+tests/lora/test_asym_unit.py::test_cost_model_crossovers[4] PASSED       [ 46%]
+tests/lora/test_asym_unit.py::test_cost_model_crossovers[6] PASSED       [ 50%]
+tests/lora/test_asym_unit.py::test_cost_model_crossovers[8] PASSED       [ 53%]
+tests/lora/test_asym_unit.py::test_async_prep_deduplicates_until_event_ready PASSED [ 57%]
+tests/lora/test_asym_unit.py::test_scheduler_prefers_ready_and_ages_cold PASSED [ 60%]
+tests/lora/test_asym_unit.py::test_scheduler_worker_payload_uses_msgpack_values PASSED [ 64%]
+tests/lora/test_asym_unit.py::test_asym_worker_holds_slots_until_compute_retires PASSED [ 67%]
+tests/lora/test_asym_unit.py::test_in_flight_combo_promotes_after_last_pin PASSED [ 71%]
+tests/lora/test_asym_unit.py::test_asym_custom_op_fake_impls PASSED      [ 75%]
+tests/lora/test_asym_unit.py::test_dymerge_lag_fifo_capacity_and_greedy PASSED [ 78%]
+tests/lora/test_asym_unit.py::test_asym_atomic_reservation_and_reset PASSED [ 82%]
+tests/lora/test_asym_unit.py::test_dense_projection_uses_shared_workspace PASSED [ 85%]
+tests/lora/test_asym_unit.py::test_ours_borrows_persistent_slots_when_ephemeral_pool_full PASSED [ 89%]
+tests/lora/test_asym_unit.py::test_asym_16_slots_256_requests_match_lru[shared_a_storage] PASSED [ 92%]
+tests/lora/test_asym_unit.py::test_asym_16_slots_256_requests_match_lru[shared_a_aug] PASSED [ 96%]
+tests/lora/test_asym_unit.py::test_lag_waiting_keeps_inflight_upload PASSED [100%]
 
 =============================== warnings summary ===============================
 vllm/__init__.py:7
@@ -791,7 +1004,7 @@ vllm/__init__.py:7
     warnings.warn(
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-======================= 24 passed, 15 warnings in 0.34s ========================
+======================= 28 passed, 15 warnings in 0.46s ========================
 ```
 
 ## 4. 七组 Trace 精确统计表
@@ -941,35 +1154,36 @@ vllm/__init__.py:7
 
 ## 5. 干跑实验计划
 
-Block 1 共 88 个微基准单元。Blocks 2–4 分别为 60、175、63 个开环点，单点硬超时 300 秒。Block 5 生成 6 张图与结果报告；E7 从已保存点提取数据，不额外消耗 GPU。Asym 同配置曲线复用子进程；失败或超时后对剩余点启动新进程。`--resume` 按已保存 JSON 跳过完成或已判定失败的点。重新运行单个失败点时删除其 JSON 后再续跑。E5 默认使用长输出 3 RPS 和短输出 26 RPS，可由 CLI 改为 E3 曲线实测拐点。
+Block 1 共 88 个微基准单元。core 有 186 个开环执行点，full 有 261 个。单点硬超时为 300 秒。Block 5 生成 6 张图与结果报告；E7 从已保存点提取数据，不额外消耗 GPU。Asym 同配置曲线复用子进程；失败或超时后对剩余点启动新进程。`--resume` 按已保存 JSON 跳过完成或已判定失败的点。重新运行单个失败点时删除其 JSON 后再续跑。E5 默认使用长输出 3 RPS 和短输出 26 RPS，可由 CLI 改为 E3 曲线实测拐点。
 
 ```text
+CORE
 Block 1: 88 cells -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/block1_exec_l2cold.csv
-B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
 B2 E1b off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_off_slots256_T2_single_vram256_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B2 E1b off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_off_slots256_T2_single_vram256_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B2 E1b off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_off_slots256_T2_single_vram256_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
@@ -1031,10 +1245,10 @@ B3 E3a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_com
 B3 E3a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E3a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps1.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B3 E3b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps1.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps1.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E3b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E3b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
@@ -1055,11 +1269,11 @@ B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_com
 B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps10.json SLO={'strict': (500, 80)} timeout=300s
-B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps18.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps18.json SLO={'strict': (500, 80)} timeout=300s
-B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
-B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps34.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps34.json SLO={'strict': (500, 80)} timeout=300s
-B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps42.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps42.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps10.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps18.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps18.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps34.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps34.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps42.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps42.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B3 E3c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps10.json SLO={'strict': (500, 80)} timeout=300s
 B3 E3c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps18.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps18.json SLO={'strict': (500, 80)} timeout=300s
 B3 E3c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
@@ -1088,8 +1302,215 @@ B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces
 B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_cpu_full_slots64_T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_gpu_full_slots64_T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E5_long ours_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_long_ours_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E5_long w/o_ephemeral_bypass slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_long_w_o_ephemeral_bypass_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E5_long w/o_async_prep slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_long_w_o_async_prep_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E5_long eviction_lru slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_long_eviction_lru_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E5_long force_cpu_merge slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_long_force_cpu_merge_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E5_long force_gpu_merge slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_long_force_gpu_merge_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E5_short ours_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_ours_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B4 E5_short w/o_ephemeral_bypass slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_w_o_ephemeral_bypass_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B4 E5_short w/o_async_prep slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_w_o_async_prep_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B4 E5_short eviction_lru slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_eviction_lru_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B4 E5_short force_cpu_merge slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_force_cpu_merge_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B4 E5_short force_gpu_merge slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_force_gpu_merge_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+Block 4 E7: summarize measured overhead -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/overhead.json
+Block 5: 6 figures and PAPER_EVAL_REPORT.md
+Derived results without execution: {'reuse_oom': 11}
+Open-loop executions: 186
+Counts by block: {1: 88, 2: 60, 3: 114, 4: 12, 5: 6}; total=280
+Resume skips saved JSON. Native methods use one subprocess per point.
+E5 uses the specified knee rates. Set --knee-long/--knee-short after inspecting E3.
+
+FULL
+Block 1: 88 cells -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/block1_exec_l2cold.csv
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a no_lora slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_no_lora_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_storage_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_dense slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_dense_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps6.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps6.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B2 E1b off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_off_slots256_T2_single_vram256_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_off_slots256_T2_single_vram256_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_off_slots256_T2_single_vram256_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_off_slots256_T2_single_vram256_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_off_slots256_T2_single_vram256_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_storage slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_storage_slots256_T2_single_vram256_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_storage slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_storage_slots256_T2_single_vram256_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_storage slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_storage_slots256_T2_single_vram256_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_storage slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_storage_slots256_T2_single_vram256_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_storage slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_storage_slots256_T2_single_vram256_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_dense slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_dense_slots256_T2_single_vram256_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_dense slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_dense_slots256_T2_single_vram256_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_dense slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_dense_slots256_T2_single_vram256_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_dense slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_dense_slots256_T2_single_vram256_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_dense slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_dense_slots256_T2_single_vram256_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_aug slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_aug_slots256_T2_single_vram256_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_aug slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_aug_slots256_T2_single_vram256_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_aug slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_aug_slots256_T2_single_vram256_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_aug slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_aug_slots256_T2_single_vram256_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E1b shared_a_aug slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T2_single_vram256_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1b_shared_a_aug_slots256_T2_single_vram256_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 off slots=16 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_off_slots16_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_storage slots=16 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_storage_slots16_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_aug slots=16 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_aug_slots16_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 off slots=32 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_off_slots32_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_storage slots=32 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_storage_slots32_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_aug slots=32 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_aug_slots32_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_off_slots64_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_storage slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_storage_slots64_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_aug_slots64_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 off slots=128 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_off_slots128_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_storage slots=128 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_storage_slots128_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_aug slots=128 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_aug_slots128_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 off slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_off_slots256_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_storage slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_storage_slots256_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B2 E2 shared_a_aug slots=256 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T3_single_slot_scale_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E2_shared_a_aug_slots256_T3_single_slot_scale_seed0_rps10.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_cpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_cpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_cpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_cpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_cpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_gpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_gpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_gpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_gpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_gpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps1.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps1.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps2.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps2.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps3.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps3.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps5.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps5.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps1.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps1.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps1.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps1.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_cpu_full_slots64_T5_comp_k8_unif_full_seed0_rps1.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_cpu_full_slots64_T5_comp_k8_unif_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_cpu_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_cpu_full_slots64_T5_comp_k8_unif_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_cpu_full_slots64_T5_comp_k8_unif_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps1.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_gpu_full_slots64_T5_comp_k8_unif_full_seed0_rps1.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_gpu_full_slots64_T5_comp_k8_unif_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_gpu_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_gpu_full_slots64_T5_comp_k8_unif_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_gpu_full_slots64_T5_comp_k8_unif_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps1.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps1.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps2.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps2.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps10.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps18.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps18.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps34.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps34.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps42.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps42.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E3c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps10.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps18.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps18.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps34.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps34.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps42.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps42.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_cpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps10.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps18.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_cpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps18.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_cpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps34.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_cpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps34.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps42.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_cpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps42.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_gpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps10.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps18.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_gpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps18.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_gpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps34.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_gpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps34.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps42.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_gpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps42.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps10.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_ours_slots64_T6_comp_k8_burst_cap32_seed0_rps10.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps18.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_ours_slots64_T6_comp_k8_burst_cap32_seed0_rps18.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_ours_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps34.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_ours_slots64_T6_comp_k8_burst_cap32_seed0_rps34.json SLO={'strict': (500, 80)} timeout=300s
+B3 E3c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps42.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_ours_slots64_T6_comp_k8_burst_cap32_seed0_rps42.json SLO={'strict': (500, 80)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k2_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k3_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k3_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k4_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k4_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
+B3 E4a vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_vllm_concat_slots64_T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k1_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k1_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E4a dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_dymerge_lag_slots64_T7_comp_sweep_grid_k_sweep_k2_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
@@ -1131,15 +1552,15 @@ B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_com
 B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k8_s0_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E4a ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4a_ours_slots64_T7_comp_sweep_grid_k_sweep_k8_s1.5_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0.8_k3_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s0.8_k3_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0.8_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s0.8_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0.8_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s0.8_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0_k3_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s0_k3_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s0_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s0_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s1.2_k3_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s1.2_k3_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s1.2_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s1.2_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s1.2_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s1.2_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s1.5_k3_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s1.5_k3_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s1.5_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s1.5_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s1.5_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s1.5_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s2_k3_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s2_k3_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s2_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s2_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B3 E4b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s2_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_vllm_concat_slots64_T7_comp_sweep_grid_skew_sweep_s2_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B3 E4b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0.8_k3_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_dymerge_lag_slots64_T7_comp_sweep_grid_skew_sweep_s0.8_k3_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E4b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0.8_k8_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_dymerge_lag_slots64_T7_comp_sweep_grid_skew_sweep_s0.8_k8_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B3 E4b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T7_comp_sweep_grid_skew_sweep_s0_k3_seed0_rps4.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E4b_dymerge_lag_slots64_T7_comp_sweep_grid_skew_sweep_s0_k3_seed0_rps4.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
@@ -1192,61 +1613,63 @@ B4 E5_short w/o_async_prep slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12
 B4 E5_short eviction_lru slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_eviction_lru_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
 B4 E5_short force_cpu_merge slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_force_cpu_merge_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
 B4 E5_short force_gpu_merge slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E5_short_force_gpu_merge_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
-B4 E6a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_off_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_cpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_gpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_cpu_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_gpu_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_ours_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6d vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
-B4 E6d dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
-B4 E6d cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_cpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
-B4 E6d gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_gpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
-B4 E6d ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_ours_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s
-B4 E6a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed1_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_off_slots64_T1_single_res64_full_seed1_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed1_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_shared_a_aug_slots64_T1_single_res64_full_seed1_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E6a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_off_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_off_slots64_T1_single_res64_full_seed0_rps5.json prewarm=64
+B4 E6a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed0_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E1a_shared_a_aug_slots64_T1_single_res64_full_seed0_rps5.json prewarm=64
+B4 E6b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json
+B4 E6b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json
+B4 E6b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_cpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_cpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json
+B4 E6b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_gpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_gpu_full_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json
+B4 E6b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed0_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3a_ours_slots64_T4_comp_k3_zipf12_full_seed0_rps4.5.json
+B4 E6c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps3.json
+B4 E6c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_dymerge_lag_slots64_T5_comp_k8_unif_full_seed0_rps3.json
+B4 E6c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_cpu_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_cpu_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json
+B4 E6c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_gpu_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_gpu_full_slots64_T5_comp_k8_unif_full_seed0_rps3.json
+B4 E6c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed0_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_ours_slots64_T5_comp_k8_unif_full_seed0_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_ours_slots64_T5_comp_k8_unif_full_seed0_rps3.json
+B4 E6d vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json
+B4 E6d dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json
+B4 E6d cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_cpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_cpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json
+B4 E6d gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_gpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_gpu_full_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json
+B4 E6d ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed0_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_ours_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_result=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3c_ours_slots64_T6_comp_k8_burst_cap32_seed0_rps26.json
+B4 E6a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed1_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_off_slots64_T1_single_res64_full_seed1_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B4 E6a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed1_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_shared_a_aug_slots64_T1_single_res64_full_seed1_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
 B4 E6b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed1_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed1_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed1_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed1_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed1_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_cpu_full_slots64_T4_comp_k3_zipf12_full_seed1_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed1_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_gpu_full_slots64_T4_comp_k3_zipf12_full_seed1_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed1_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_ours_slots64_T4_comp_k3_zipf12_full_seed1_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed1_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_vllm_concat_slots64_T5_comp_k8_unif_full_seed1_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E6c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed1_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_vllm_concat_slots64_T5_comp_k8_unif_full_seed1_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B4 E6c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed1_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_dymerge_lag_slots64_T5_comp_k8_unif_full_seed1_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed1_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_cpu_full_slots64_T5_comp_k8_unif_full_seed1_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed1_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_gpu_full_slots64_T5_comp_k8_unif_full_seed1_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed1_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_ours_slots64_T5_comp_k8_unif_full_seed1_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6d vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed1_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed1_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B4 E6d vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed1_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed1_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B4 E6d dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed1_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed1_rps26.json SLO={'strict': (500, 80)} timeout=300s
 B4 E6d cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed1_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_cpu_full_slots64_T6_comp_k8_burst_cap32_seed1_rps26.json SLO={'strict': (500, 80)} timeout=300s
 B4 E6d gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed1_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_gpu_full_slots64_T6_comp_k8_burst_cap32_seed1_rps26.json SLO={'strict': (500, 80)} timeout=300s
 B4 E6d ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed1_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_ours_slots64_T6_comp_k8_burst_cap32_seed1_rps26.json SLO={'strict': (500, 80)} timeout=300s
-B4 E6a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed2_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_off_slots64_T1_single_res64_full_seed2_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed2_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_shared_a_aug_slots64_T1_single_res64_full_seed2_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E6a off slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed2_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_off_slots64_T1_single_res64_full_seed2_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
+B4 E6a shared_a_aug slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T1_single_res64_full_seed2_rps5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6a_shared_a_aug_slots64_T1_single_res64_full_seed2_rps5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s prewarm=64
 B4 E6b vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed2_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_vllm_concat_slots64_T4_comp_k3_zipf12_full_seed2_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6b dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed2_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_dymerge_lag_slots64_T4_comp_k3_zipf12_full_seed2_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6b cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed2_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_cpu_full_slots64_T4_comp_k3_zipf12_full_seed2_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6b gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed2_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_gpu_full_slots64_T4_comp_k3_zipf12_full_seed2_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6b ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T4_comp_k3_zipf12_full_seed2_rps4.5.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6b_ours_slots64_T4_comp_k3_zipf12_full_seed2_rps4.5.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed2_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_vllm_concat_slots64_T5_comp_k8_unif_full_seed2_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
+B4 E6c vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed2_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_vllm_concat_slots64_T5_comp_k8_unif_full_seed2_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B4 E6c dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed2_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_dymerge_lag_slots64_T5_comp_k8_unif_full_seed2_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6c cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed2_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_cpu_full_slots64_T5_comp_k8_unif_full_seed2_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6c gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed2_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_gpu_full_slots64_T5_comp_k8_unif_full_seed2_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
 B4 E6c ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T5_comp_k8_unif_full_seed2_rps3.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6c_ours_slots64_T5_comp_k8_unif_full_seed2_rps3.json SLO={'strict': (2000, 100), 'loose': (5000, 120)} timeout=300s
-B4 E6d vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed2_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed2_rps26.json SLO={'strict': (500, 80)} timeout=300s
+B4 E6d vllm_concat slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed2_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_vllm_concat_slots64_T6_comp_k8_burst_cap32_seed2_rps26.json SLO={'strict': (500, 80)} timeout=300s reuse_oom=/workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E3b_vllm_concat_slots64_T5_comp_k8_unif_full_seed0_rps1.json
 B4 E6d dymerge_lag slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed2_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_dymerge_lag_slots64_T6_comp_k8_burst_cap32_seed2_rps26.json SLO={'strict': (500, 80)} timeout=300s
 B4 E6d cpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed2_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_cpu_full_slots64_T6_comp_k8_burst_cap32_seed2_rps26.json SLO={'strict': (500, 80)} timeout=300s
 B4 E6d gpu_full slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed2_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_gpu_full_slots64_T6_comp_k8_burst_cap32_seed2_rps26.json SLO={'strict': (500, 80)} timeout=300s
 B4 E6d ours slots=64 /workspace/work/vllm-v0.17.0/A/paper_eval_12h/traces/T6_comp_k8_burst_cap32_seed2_rps26.jsonl -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/runs/E6d_ours_slots64_T6_comp_k8_burst_cap32_seed2_rps26.json SLO={'strict': (500, 80)} timeout=300s
 Block 4 E7: summarize measured overhead -> /workspace/work/vllm-v0.17.0/A/paper_eval_12h/results/overhead.json
 Block 5: 6 figures and PAPER_EVAL_REPORT.md
-Counts by block: {1: 88, 2: 60, 3: 175, 4: 63, 5: 6}; total=392
-Resume skips saved point JSON; native methods use one subprocess per point.
+Derived results without execution: {'reuse_oom': 20, 'reuse_result': 17}
+Open-loop executions: 261
+Counts by block: {1: 88, 2: 60, 3: 159, 4: 42, 5: 6}; total=355
+Resume skips saved JSON. Native methods use one subprocess per point.
 E5 uses the specified knee rates. Set --knee-long/--knee-short after inspecting E3.
 ```
 
@@ -1261,12 +1684,12 @@ source .venv-paper/bin/activate
 python -m pip install -U pip
 python -m pip install -e . matplotlib
 python A/paper_eval_12h/generate_traces.py --allow-length-only
-python A/paper_eval_12h/run_all.py --dry-run-plan
+python A/paper_eval_12h/run_all.py --profile core --dry-run-plan
 mkdir -p A/paper_eval_12h/results
-CUDA_VISIBLE_DEVICES=0 nohup python -u A/paper_eval_12h/run_all.py --allow-length-only \
+CUDA_VISIBLE_DEVICES=0 nohup python -u A/paper_eval_12h/run_all.py --profile core --allow-length-only \
   > A/paper_eval_12h/results/paper_run.log 2>&1 &
 
 # 断点恢复
-CUDA_VISIBLE_DEVICES=0 nohup python -u A/paper_eval_12h/run_all.py --allow-length-only --resume \
+CUDA_VISIBLE_DEVICES=0 nohup python -u A/paper_eval_12h/run_all.py --profile core --allow-length-only --resume \
   >> A/paper_eval_12h/results/paper_run.log 2>&1 &
 ```

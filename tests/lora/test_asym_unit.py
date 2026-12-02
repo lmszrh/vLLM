@@ -311,7 +311,8 @@ def test_scheduler_worker_payload_uses_msgpack_values() -> None:
     )
 
 
-def test_asym_worker_holds_slots_until_compute_retires(monkeypatch) -> None:
+@pytest.fixture
+def cpu_worker_factory(monkeypatch):
     from vllm.lora.asym import runtime as asym_runtime
 
     class ReadyEvent:
@@ -368,27 +369,37 @@ def test_asym_worker_holds_slots_until_compute_retires(monkeypatch) -> None:
         ),
     )
     monkeypatch.setattr(asym_runtime, "install_augmented_projections", lambda *_: None)
-    runner = SimpleNamespace(
-        lora_config=LoRAConfig(
-            lora_dtype=torch.bfloat16,
-            asym_config=AsymConfig(
-                mode="ours",
-                shared_a_path="/ref",
-                adapter_paths={1: "/ref", 2: "/2"},
-                b_cache_slots=2,
-                ephemeral_slots=1,
-                enable_async_prep=False,
-                cpu_merge_threads=1,
+
+    def create(config):
+        runner = SimpleNamespace(
+            lora_config=LoRAConfig(
+                lora_dtype=torch.bfloat16,
+                asym_config=config,
             ),
-        ),
-        device=torch.device("cpu"),
-        lora_manager=SimpleNamespace(
-            _adapter_manager=None, _load_adapter=lambda req: req
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=4),
-        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+            device=torch.device("cpu"),
+            lora_manager=SimpleNamespace(
+                _adapter_manager=None, _load_adapter=lambda req: req
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=4),
+            compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+        )
+        return asym_runtime.AsymWorkerRuntime(runner), copies, ReadyEvent
+
+    return create
+
+
+def test_asym_worker_holds_slots_until_compute_retires(cpu_worker_factory) -> None:
+    runtime, copies, _ = cpu_worker_factory(
+        AsymConfig(
+            mode="ours",
+            shared_a_path="/ref",
+            adapter_paths={1: "/ref", 2: "/2"},
+            b_cache_slots=2,
+            ephemeral_slots=1,
+            enable_async_prep=False,
+            cpu_merge_threads=1,
+        )
     )
-    runtime = asym_runtime.AsymWorkerRuntime(runner)
     combo = LoRARequest(
         "combo", 3, composite_lora_ids=(2, 1), composite_weights=(0.5, -0.25)
     )
@@ -408,12 +419,15 @@ def test_asym_worker_holds_slots_until_compute_retires(monkeypatch) -> None:
         event.ready = False
         # A retired request's event still owns its ephemeral slot.
         recipes, errors = runtime.synchronize([("b", other, True)], set(), {"b"}, 0)
-        assert not recipes and not errors
+        assert not errors and recipes == {"b": ((0, 1.0),)}
+        torch.testing.assert_close(
+            runtime.storage.pool[1], torch.full((4,), 0.75, dtype=torch.bfloat16)
+        )
         event.ready = True
         recipes, errors = runtime.synchronize([("b", other, True)], set(), {"b"}, 0)
-        assert not errors and recipes == {"b": ((1, 1.0),)}
+        assert not errors and recipes == {"b": ((0, 1.0),)}
         torch.testing.assert_close(
-            runtime.storage.pool[1], torch.full((4,), 0.25, dtype=torch.bfloat16)
+            runtime.storage.pool[0], torch.full((4,), 0.25, dtype=torch.bfloat16)
         )
         runtime.config.prefetch_window = 1
         cold = LoRARequest("cold", 1, "unused")
@@ -578,3 +592,139 @@ def test_dense_projection_uses_shared_workspace(monkeypatch):
     monkeypatch.setattr(b_kernels, "dense_lora", dense)
     projection = DenseProjection(SimpleNamespace(base_layer=base), a, [b], ws, 256)
     torch.testing.assert_close(projection(x, None), x @ w.t() + x @ a.t() @ b.t())
+
+
+def test_ours_borrows_persistent_slots_when_ephemeral_pool_full():
+    cache = AsymCacheManager(AsymConfig(mode="ours", ephemeral_slots=8), 64)
+    combos = [((1, 0.5), (atom, 0.5)) for atom in range(2, 22)]
+    for combo in combos:
+        cache.record_request(combo)
+        entry = cache.reserve(combo)
+        assert entry is not None and entry.ephemeral
+        cache.pin(combo)
+    assert len({cache.get(combo).slot for combo in combos}) == 20
+    borrowed = combos[-1]
+    assert cache.get(borrowed).slot < cache.persistent_slots
+    cache.record_request(borrowed)
+    cache.unpin(borrowed)
+    assert not cache.get(borrowed).ephemeral
+
+
+@pytest.mark.parametrize("mode", ["shared_a_storage", "shared_a_aug"])
+def test_asym_16_slots_256_requests_match_lru(cpu_worker_factory, mode):
+    from collections import OrderedDict
+
+    from vllm.lora.asym.integration import SchedulerAsym
+    from vllm.v1.request import RequestStatus
+
+    # The pool has 256 atoms. Repeated hot groups exercise LRU hits between
+    # disjoint cold groups, while more waiting requests exist than slots.
+    sequence = [1 + (index // 32) * 24 + index % 16 for index in range(256)]
+    paths = {atom: f"/{atom}" for atom in range(1, 257)}
+    config = AsymConfig(
+        mode=mode,
+        shared_a_path="/1",
+        adapter_paths=paths,
+        b_cache_slots=16,
+        enable_async_prep=False,
+        prefetch_window=4,
+    )
+    runtime, _, _ = cpu_worker_factory(config)
+    calls = []
+
+    def prepare(candidates, running, live, preemptions, available):
+        calls.append(tuple(i for i, _, _ in candidates))
+        ready, errors = runtime.synchronize(
+            candidates, running, live, preemptions, available
+        )
+        return ready, errors, runtime.has_pending_sync(), runtime.bound_requests()
+
+    scheduler = SchedulerAsym(config, prepare)
+    waiting = [
+        SimpleNamespace(
+            request_id=str(i),
+            lora_request=LoRARequest(str(atom), atom, paths[atom]),
+            status=RequestStatus.WAITING,
+            arrival_time=0.0,
+        )
+        for i, atom in enumerate(sequence)
+    ]
+    live = {req.request_id: req for req in waiting}
+    oracle = OrderedDict()
+    misses = 0
+    try:
+        while waiting:
+            batch = waiting[:4]
+            _, errors = scheduler.update(waiting, [], live, 0, 16)
+            assert not errors and len(calls[-1]) == len(waiting)
+            assert all(req.request_id in scheduler.recipes(live) for req in batch)
+            # Restrict a later worker's candidate view to emulate a moved
+            # prefetch window. Live waiting bindings still own their slots.
+            slots = {
+                req.request_id: runtime._bindings[req.request_id].keys for req in batch
+            }
+            runtime.synchronize([], set(), set(live), 0)
+            assert all(
+                runtime._bindings[key].keys == keys for key, keys in slots.items()
+            )
+            del waiting[:4]
+            call_count = len(calls)
+            scheduler.update([], batch, live, 0, 16)
+            assert len(calls) == call_count  # Decoding makes zero preparation RPCs.
+            for request in batch:
+                atom = request.lora_request.lora_int_id
+                if atom not in oracle:
+                    misses += 1
+                    if len(oracle) == 16:
+                        oracle.popitem(last=False)
+                oracle[atom] = None
+                oracle.move_to_end(atom)
+                live.pop(request.request_id)
+
+        scheduler.update([], [], live, 0, 16)
+        assert not runtime._bindings
+        uploads = (
+            runtime.metrics.snapshot()["h2d_b_bytes"] // runtime.storage.pool[0].nbytes
+        )
+        assert abs(uploads - misses) <= 0.15 * misses
+        assert uploads == misses == 128
+    finally:
+        runtime.shutdown()
+
+
+def test_lag_waiting_keeps_inflight_upload(cpu_worker_factory):
+    paths = {i: f"/{i}" for i in range(1, 5)}
+    runtime, _, event = cpu_worker_factory(
+        AsymConfig(
+            mode="dymerge_lag",
+            shared_a_path="/1",
+            adapter_paths=paths,
+            b_cache_slots=2,
+            enable_async_prep=True,
+        )
+    )
+    event.ready = False
+    old = LoRARequest("old", 5, composite_lora_ids=(1, 2), composite_weights=(0.5, 0.5))
+    new = LoRARequest("new", 3, "/3")
+    try:
+        runtime.synchronize([("old", old, False)], set(), {"old"}, 0, 1)
+        for future in runtime.prep._active.values():
+            future.result(timeout=5)
+        for _ in range(3):
+            ready, errors = runtime.synchronize(
+                [("new", new, True), ("old", old, False)], set(), {"old", "new"}, 0, 1
+            )
+            assert not ready and not errors
+            assert runtime._bindings["old"].keys == (1, 2)
+            assert "new" not in runtime._bindings
+        event.ready = True
+        ready, errors = runtime.synchronize(
+            [("new", new, True), ("old", old, False)], set(), {"old", "new"}, 0, 1
+        )
+        assert "old" in ready and not errors
+        assert (
+            runtime.metrics.snapshot()["h2d_b_bytes"]
+            == 2 * runtime.storage.pool[0].nbytes
+        )
+    finally:
+        runtime.shutdown()

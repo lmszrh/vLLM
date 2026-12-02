@@ -257,17 +257,12 @@ def render(baseline, rows, output, is_dummy):
         )
     save(fig, axes, 2)
 
-    fig, axes = setup(4)
-    for ax, (exp, field, fixed, setting) in zip(
-        axes,
-        (
-            ("E4a", "k", "skew", 0.0),
-            ("E4a", "k", "skew", 1.5),
-            ("E4b", "skew", "k", 3),
-            ("E4b", "skew", "k", 8),
-        ),
-        strict=True,
-    ):
+    sweeps = [("E4a", "k", "skew", 0.0), ("E4a", "k", "skew", 1.5)]
+    experiments = {row["curve"]["experiment"] for row in rows}
+    if "E4b" in experiments:
+        sweeps.extend([("E4b", "skew", "k", 3), ("E4b", "skew", "k", 8)])
+    fig, axes = setup(len(sweeps))
+    for ax, (exp, field, fixed, setting) in zip(axes, sweeps, strict=True):
         curve_panel(
             ax,
             exp,
@@ -280,10 +275,11 @@ def render(baseline, rows, output, is_dummy):
         ax.set_title(f"{exp} · {fixed}={setting:g}")
     save(fig, axes, 3)
 
-    fig, axes = setup(3, rows=2)
-    for ax, exp in zip(
-        axes, ("E5_long", "E5_short", "E6a", "E6b", "E6c", "E6d"), strict=True
-    ):
+    ablation_panels = ["E5_long", "E5_short"]
+    if "E6a" in experiments:
+        ablation_panels.extend(("E6a", "E6b", "E6c", "E6d"))
+    fig, axes = setup(3, rows=2) if len(ablation_panels) == 6 else setup(2)
+    for ax, exp in zip(axes, ablation_panels, strict=True):
         values = defaultdict(list)
         for r in complete:
             if r["curve"]["experiment"] == exp:
@@ -301,7 +297,7 @@ def render(baseline, rows, output, is_dummy):
                 yerr=width,
                 color=color,
                 alpha=0.6 + 0.35 * ((i % 3) / 2),
-                label=method if method in STYLE else None,
+                label=method if method in STYLE else ("ours" if i == 0 else None),
             )
         ax.set_xticks(
             range(len(values)), list(values), rotation=40, ha="right", fontsize=7

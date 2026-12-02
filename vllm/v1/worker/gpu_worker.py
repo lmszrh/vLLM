@@ -816,9 +816,11 @@ class Worker(WorkerBase):
         self.model_runner._dummy_run(1, uniform_decode=True)
 
     def asym_prepare(self, candidates, running, live, preemptions, available):
-        return self.model_runner.asym_runtime.synchronize(
+        runtime = self.model_runner.asym_runtime
+        ready, errors = runtime.synchronize(
             candidates, running, live, preemptions, available
         )
+        return ready, errors, runtime.has_pending_sync(), runtime.bound_requests()
 
     def asym_eval_replays(self, reset=False):
         from vllm.compilation.counter import compilation_counter
@@ -826,13 +828,36 @@ class Worker(WorkerBase):
         if reset:
             compilation_counter.track_replays = True
             compilation_counter.num_cudagraph_replays = 0
+            compilation_counter.eval_native_b_bytes = 0
+            compilation_counter.eval_native_max_b_bytes = 0
+            if runtime := getattr(self.model_runner, "asym_runtime", None):
+                runtime.metrics.asym_reset_state()
         return compilation_counter.num_cudagraph_replays
+
+    def asym_eval_transfer(self):
+        from vllm.compilation.counter import compilation_counter
+
+        if runtime := getattr(self.model_runner, "asym_runtime", None):
+            return {
+                "h2d_b_bytes": runtime.metrics.snapshot()["h2d_b_bytes"],
+                "b_slot_bytes": runtime.storage.pool[0].nbytes,
+            }
+        return {
+            "h2d_b_bytes": compilation_counter.eval_native_b_bytes,
+            "b_slot_bytes": compilation_counter.eval_native_max_b_bytes,
+        }
 
     def asym_reset_state(self):
         from vllm.compilation.counter import compilation_counter
 
-        self.model_runner.asym_runtime.asym_reset_state()
+        runtime = self.model_runner.asym_runtime
+        runtime.asym_reset_state()
         compilation_counter.num_cudagraph_replays = 0
+        return {
+            "bindings": len(runtime.bound_requests()),
+            "pending": runtime.has_pending_sync(),
+            "resident_slots": len(runtime.cache.snapshot()),
+        }
 
     def asym_metrics(self):
         return self.model_runner.asym_runtime.metrics.snapshot()

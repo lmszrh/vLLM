@@ -806,6 +806,8 @@ class EngineCore:
             (metrics,) = self.model_executor.collective_rpc(
                 method, timeout, args, kwargs
             )
+            if asym := getattr(self.scheduler, "asym", None):
+                metrics["preemptions"] += asym.deferred_preemptions
             if observer := getattr(self, "_asym_eval_observer", None):
                 summary = observer.snapshot()
                 sync_wait = metrics["prep_exposed_wait_ms"]

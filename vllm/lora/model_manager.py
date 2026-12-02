@@ -9,6 +9,7 @@ import regex as re
 import torch
 from torch import nn
 
+from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.logger import init_logger
@@ -249,18 +250,33 @@ class LoRAModelManager:
             "Activating LoRA. int id: %d, slot index: %d", lora_model.id, index
         )
         self.lora_index_to_id[index] = lora_model.id
+        eval_bytes = 0
         for module_name, module in self.modules.items():
             module_lora = self._get_lora_layer_weights(lora_model, module_name)
             if not module_lora:
                 module.reset_lora(index)
                 continue
 
+            if compilation_counter.track_replays:
+                factors = module_lora.lora_b
+                if not isinstance(factors, (tuple, list)):
+                    factors = (factors,)
+                eval_bytes += sum(
+                    factor.nbytes
+                    for factor in factors
+                    if factor is not None and factor.device.type == "cpu"
+                )
             module.set_lora(
                 index,
                 module_lora.lora_a,
                 module_lora.lora_b,
             )
 
+        if compilation_counter.track_replays:
+            compilation_counter.eval_native_b_bytes += eval_bytes
+            compilation_counter.eval_native_max_b_bytes = max(
+                compilation_counter.eval_native_max_b_bytes, eval_bytes
+            )
         return True
 
     def _deactivate_adapter(self, lora_id: int):

@@ -23,6 +23,8 @@ class CompilationCounter:
     num_cudagraph_captured: int = 0
     track_replays: bool = False
     num_cudagraph_replays: int = 0
+    eval_native_b_bytes: int = 0
+    eval_native_max_b_bytes: int = 0
     # InductorAdapter.compile calls
     num_inductor_compiles: int = 0
     # EagerAdapter.compile calls
