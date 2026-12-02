@@ -167,7 +167,9 @@ def render(baseline, rows, output, is_dummy):
             ax.grid(axis="y", color=".90", linewidth=0.5)
             ax.set_axisbelow(True)
             if len(axes) > 1:
-                ax.set_title(f"({chr(97 + i)}) {ax.get_title()}", loc="left")
+                title = ax.get_title()
+                ax.set_title("")
+                ax.set_title(f"({chr(97 + i)}) {title}", loc="left")
             h, labels = ax.get_legend_handles_labels()
             handles.update(zip(labels, h, strict=True))
         top = 1
@@ -270,8 +272,11 @@ def render(baseline, rows, output, is_dummy):
         if i < 2:
             axes[i].set(yscale="log", ylim=(100, 100000))
         if any(r["curve"]["experiment"] == exp and r["status"] in {"OOM", "REUSED_OOM"} for r in rows):
-            axes[i].text(0.04, 0.94, "vLLM-Concat: OOM", transform=axes[i].transAxes,
-                         va="top", color=STYLE["vllm_concat"][0], fontsize=7)
+            axes[i].text(0.96 if i == 1 else 0.04, 0.66 if i == 1 else 0.94,
+                         "vLLM-Concat: OOM",
+                         transform=axes[i].transAxes, ha="right" if i == 1 else "left",
+                         va="top", color="#955c00", fontsize=7,
+                         bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
     save(fig, axes, 2)
 
     sweeps = [("E4a", "k", "skew", 0.0), ("E4a", "k", "skew", 1.5)]
@@ -297,8 +302,9 @@ def render(baseline, rows, output, is_dummy):
                 and r["point"]["k"] == 8 and r["status"] in {"OOM", "REUSED_OOM"}
                 for r in rows
             ):
-                ax.text(8, 0.94, "vLLM-Concat: OOM", transform=ax.get_xaxis_transform(),
-                        ha="right", va="top", fontsize=7, color=STYLE["vllm_concat"][0])
+                ax.text(8, 0.49, "vLLM-Concat: OOM", transform=ax.get_xaxis_transform(),
+                        ha="right", va="top", fontsize=7, color="#955c00",
+                        bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
     save(fig, axes, 3)
 
     fig, axes = setup(2, rows=2)
