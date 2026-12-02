@@ -21,6 +21,8 @@ class CompilationCounter:
     num_gpu_runner_capture_triggers: int = 0
     # Number of CUDAGraphs captured
     num_cudagraph_captured: int = 0
+    track_replays: bool = False
+    num_cudagraph_replays: int = 0
     # InductorAdapter.compile calls
     num_inductor_compiles: int = 0
     # EagerAdapter.compile calls

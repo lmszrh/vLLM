@@ -196,6 +196,13 @@ class FixFunctionalizationPass(VllmInductorPass):
                     graph, node, mutated_args={1: "packed_scratch", 2: "delta_scratch"}
                 )
             elif (
+                hasattr(torch.ops.vllm, "asym_dense_lora")
+                and at_target == torch.ops.vllm.asym_dense_lora.default
+            ):
+                self.defunctionalize(
+                    graph, node, mutated_args={1: "output", 2: "scratch"}
+                )
+            elif (
                 hasattr(torch.ops.vllm, "asym_storage_lora")
                 and at_target == torch.ops.vllm.asym_storage_lora.default
             ):

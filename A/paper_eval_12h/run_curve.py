@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Replay open-loop arrivals on a single engine and save each finished point."""
+
+import argparse
+import json
+import math
+import statistics
+import time
+from pathlib import Path
+
+from common import HERE, TIMEOUT, adapter_paths, atomic_json, merge_concat, slo
+
+
+def open_loop(engine, requests, params, loras):
+    """Bill latency from the scheduled arrival, including injector delay."""
+    start = time.monotonic()
+    wall_start = time.time()
+    output_queue = engine.engine_core.outputs_queue
+    injection_lag = {}
+    first = {}
+    completed = {}
+    next_request = 0
+    while len(completed) < len(requests):
+        now = time.monotonic()
+        if now - start >= TIMEOUT:
+            raise TimeoutError("Open-loop point exceeded 300 seconds")
+        while next_request < len(requests):
+            row = requests[next_request]
+            if start + row["arrival_offset_s"] > now:
+                break
+            rid = str(next_request)
+            engine.add_request(
+                rid,
+                {"prompt_token_ids": row["prompt_token_ids"]},
+                params[next_request],
+                lora_request=loras[next_request],
+                arrival_time=wall_start + row["arrival_offset_s"],
+            )
+            injection_lag[next_request] = max(
+                0.0, (time.monotonic() - start - row["arrival_offset_s"]) * 1000
+            )
+            next_request += 1
+        # The output queue has one consumer. Never block on decode while a
+        # separate EngineCore process continues to advance the GPU.
+        if output_queue.empty():
+            delay = 0.001
+            if next_request < len(requests):
+                deadline = start + requests[next_request]["arrival_offset_s"]
+                delay = max(0.0, min(delay, deadline - time.monotonic()))
+            time.sleep(delay)
+            continue
+        outputs = engine.step()
+        now = time.monotonic()
+        for result in outputs:
+            if not result.outputs:
+                continue
+            count = len(result.outputs[0].token_ids)
+            if count:
+                first.setdefault(result.request_id, now)
+            if result.finished:
+                if not count:
+                    raise RuntimeError(
+                        f"Request {result.request_id} finished without tokens"
+                    )
+                index = int(result.request_id)
+                if count != requests[index]["max_tokens"]:
+                    raise RuntimeError(
+                        f"Request {index} failed to consume its token budget"
+                    )
+                arrival = start + requests[index]["arrival_offset_s"]
+                ttft = (first[result.request_id] - arrival) * 1000
+                e2e = (now - arrival) * 1000
+                completed[index] = dict(
+                    ttft_ms=ttft,
+                    tpot_ms=(e2e - ttft) / max(1, count - 1),
+                    e2e_ms=e2e,
+                    normalized_latency_ms=e2e / count,
+                    output_tokens=count,
+                    injection_lag_ms=injection_lag[index],
+                    arrival_offset_s=requests[index]["arrival_offset_s"],
+                )
+    return list(completed.values()), time.monotonic() - start
+
+
+def summarize(rows, duration, cap):
+    summary = {
+        "wall_s": duration,
+        "requests": len(rows),
+        "request_throughput": len(rows) / duration,
+        "output_throughput": sum(row["output_tokens"] for row in rows) / duration,
+    }
+    for name in ("ttft_ms", "tpot_ms", "e2e_ms", "normalized_latency_ms"):
+        samples = sorted(row[name] for row in rows)
+        summary[name + "_mean"] = statistics.mean(samples)
+        summary[name + "_p95"] = samples[math.ceil(0.95 * len(samples)) - 1]
+    for label, (ttft, tpot) in slo(cap).items():
+        passed = sum(row["ttft_ms"] <= ttft and row["tpot_ms"] <= tpot for row in rows)
+        summary[label + "_slo_goodput"] = passed / duration
+        summary[label + "_slo_attainment"] = passed / len(rows)
+    return summary
+
+
+def make_engine(curve, model, paths):
+    from common import COSTS
+
+    from vllm import EngineArgs, LLMEngine
+
+    method = curve["mode"]
+    native = method in {"off", "no_lora", "vllm_concat"}
+    config = (
+        None
+        if native
+        else dict(
+            COSTS,
+            mode=method,
+            shared_a_path=paths[1],
+            adapter_paths=paths,
+            b_cache_slots=curve["slots"],
+            **curve["overrides"],
+        )
+    )
+    args = EngineArgs(
+        model=model,
+        dtype="bfloat16",
+        tensor_parallel_size=1,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=2048,
+        max_model_len=4096,
+        max_num_seqs=64,
+        gpu_memory_utilization=0.90,
+        enforce_eager=False,
+        async_scheduling=False,
+        enable_lora=method != "no_lora",
+        max_loras=curve["slots"],
+        max_cpu_loras=max(curve["slots"], 256),
+        max_lora_rank=2 ** (16 * curve["k"] - 1).bit_length()
+        if method == "vllm_concat"
+        else 16,
+        asym_config=config,
+        skip_tokenizer_init=True,
+    )
+    return LLMEngine.from_engine_args(args, enable_multiprocessing=True)
+
+
+def run_point(engine, curve, point, paths, concat_pool):
+    from vllm import SamplingParams
+    from vllm.lora.request import LoRARequest
+
+    rows = [json.loads(line) for line in Path(point["trace"]).read_text().splitlines()]
+    params, loras = [], []
+    mode = curve["mode"]
+    for row in rows:
+        if len(row["prompt_token_ids"]) + row["max_tokens"] > 4096:
+            raise ValueError(
+                f"Trace source row {row['source_index']} exceeds context length"
+            )
+        params.append(
+            SamplingParams(
+                temperature=0.0,
+                max_tokens=row["max_tokens"],
+                ignore_eos=True,
+                detokenize=False,
+            )
+        )
+        identifier = row["lora_int_id"]
+        atoms = tuple(row["atoms"])
+        weights = tuple(row.get("weights", (1.0,)))
+        if mode == "no_lora":
+            lora = None
+        elif len(atoms) == 1:
+            lora = LoRARequest(str(identifier), identifier, paths[identifier])
+        elif mode == "vllm_concat":
+            path = merge_concat(concat_pool, identifier, atoms, weights, paths)
+            lora = LoRARequest(str(identifier), identifier, path)
+        else:
+            lora = LoRARequest(
+                str(identifier),
+                identifier,
+                paths[atoms[0]],
+                composite_lora_ids=atoms,
+                composite_weights=weights,
+            )
+        loras.append(lora)
+    has_asym = mode not in {"off", "no_lora", "vllm_concat"}
+    if has_asym:
+        engine.collective_rpc("asym_reset_state")
+    engine.collective_rpc("asym_eval_observer", args=(True,))
+    measured, duration = open_loop(engine, rows, params, loras)
+    (observer,) = engine.collective_rpc("asym_eval_observer")
+    metrics = engine.collective_rpc("asym_metrics")[0] if has_asym else {}
+    return dict(
+        summarize(measured, duration, point["cap"]),
+        **(observer | metrics),
+        cuda_graph_verified=observer["cuda_graph_replays"] > 0,
+        request_results=measured,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--curve", type=Path, required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--pool", type=Path, required=True)
+    args = parser.parse_args()
+    curve = json.loads(args.curve.read_text())
+    paths = adapter_paths(args.pool)
+    engine = None
+    for point in curve["points"]:
+        try:
+            if engine is None:
+                engine = make_engine(curve, args.model, paths)
+            result = run_point(
+                engine, curve, point, paths, HERE / "results/concat_pool"
+            )
+            status = "OK"
+        except Exception as error:
+            kind = type(error).__name__
+            status = (
+                "TIMEOUT"
+                if isinstance(error, TimeoutError)
+                else "OOM"
+                if "out of memory" in str(error).lower() or kind == "OutOfMemoryError"
+                else "ERROR"
+            )
+            result = {"error": str(error), "exception": kind}
+        atomic_json(
+            point["output"],
+            dict(
+                curve={k: v for k, v in curve.items() if k != "points"},
+                point=point,
+                status=status,
+                **result,
+            ),
+        )
+        if status != "OK":
+            break
+
+
+if __name__ == "__main__":
+    main()

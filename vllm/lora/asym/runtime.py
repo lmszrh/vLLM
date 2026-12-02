@@ -74,6 +74,7 @@ class AsymWorkerRuntime:
         assert lora_config is not None and lora_config.asym_config is not None
         self.config = lora_config.asym_config
         self.mode = self.config.mode
+        self.direct_multi = self.mode in ("direct_sa", "dymerge_lag")
         self.device = runner.device
         self.slot_count = self.config.b_cache_slots
         assert self.slot_count is not None
@@ -128,13 +129,14 @@ class AsymWorkerRuntime:
         )
         self.workspace = ProjectionWorkspace(
             max_tokens,
-            self.slot_count if self.mode == "direct_sa" else 1,
+            self.slot_count if self.direct_multi else 1,
             self.slot_count,
             self.device,
             lora_config.lora_dtype,
             layers,
-            direct_multi=self.mode == "direct_sa",
+            direct_multi=self.direct_multi,
             storage_only=self.mode == "shared_a_storage",
+            dense=self.mode == "shared_a_dense",
         )
         install_augmented_projections(
             layers, self.workspace, self.mode, self.config.b_direct_max_m
@@ -208,7 +210,7 @@ class AsymWorkerRuntime:
                 raise ValueError(f"Unknown Asym source adapter IDs: {missing}")
             required = len(key) + self._requires_gpu_merge
             if (
-                self._requires_gpu_merge or self.mode == "direct_sa"
+                self._requires_gpu_merge or self.direct_multi
             ) and required > self.cache.persistent_slots:
                 raise ValueError(f"Asym recipe requires {required} persistent B slots")
 
@@ -352,7 +354,14 @@ class AsymWorkerRuntime:
             self._ready.pop(produced, None)
             self._preparing[produced] = key
         try:
-            self.prep.submit(key, prepare, prefetched=prefetched)
+            start = monotonic() if not self.config.enable_async_prep else None
+            try:
+                self.prep.submit(key, prepare, prefetched=prefetched)
+            finally:
+                if start is not None:
+                    self.metrics.add(
+                        "prep_exposed_wait_ms", (monotonic() - start) * 1000
+                    )
         except Exception as error:
             self._failures[key] = str(error)
             self._complete(key, self._jobs[key], None)
@@ -408,6 +417,30 @@ class AsymWorkerRuntime:
         self._submit(key, entry.slot, request, placement, (), (), prefetched)
         return True
 
+    def _start_atomic(
+        self, keys: tuple[Key, ...], request: LoRARequest, prefetched: bool
+    ) -> bool:
+        for key in keys:
+            if key in self._failures:
+                raise ValueError(self._failures[key])
+        entries = self.cache.reserve_many(keys)
+        if entries is None:
+            return False
+        pinned = []
+        try:
+            for entry in entries:
+                self.cache.pin(entry.key)
+                pinned.append(entry.key)
+            for entry in entries:
+                key = entry.key
+                if key not in self._preparing and self._ready_event(key) is None:
+                    self._submit(key, entry.slot, request, "cpu", (), (), prefetched)
+        except Exception:
+            for key in pinned:
+                self._unpin(key)
+            raise
+        return True
+
     def _prepare(
         self, request_id: str, request: LoRARequest, *, prefetched: bool
     ) -> bool:
@@ -415,7 +448,7 @@ class AsymWorkerRuntime:
             return True
         key = _key(request)
         self._validate(request, key)
-        if self.mode == "direct_sa":
+        if self.direct_multi:
             keys: tuple[Key, ...] = tuple(atom for atom, _ in _atoms(key))
             weights = _weights(request, key)
         else:
@@ -423,7 +456,7 @@ class AsymWorkerRuntime:
         if request_id not in self._observed:
             self._observed.add(request_id)
             self.cache.record_request(key)
-            if self.mode == "direct_sa":
+            if self.direct_multi:
                 self.metrics.add("direct_reqs")
             if all(self._ready_event(source) is not None for source in keys):
                 self.metrics.add("exact_hits")
@@ -433,8 +466,11 @@ class AsymWorkerRuntime:
             self._dedup.add(request_id)
             self.metrics.add("in_flight_dedup_hits")
 
-        if self.mode == "direct_sa" and not self.cache.can_reserve(keys):
-            return False
+        if self.direct_multi:
+            if not self._start_atomic(keys, request, prefetched):
+                return False
+            self._bindings[request_id] = _Binding(keys, weights)
+            return True
         pinned = []
         try:
             for source in keys:
@@ -457,6 +493,7 @@ class AsymWorkerRuntime:
         running: set[str],
         live: set[str],
         preemptions: int,
+        available: int | None = None,
     ) -> tuple[dict[str, Recipe], dict[str, str]]:
         self.metrics.add("preemptions", preemptions)
         candidate_ids = {request_id for request_id, _, _ in candidates}
@@ -470,21 +507,33 @@ class AsymWorkerRuntime:
 
         errors = dict(self._request_errors)
         self._request_errors.clear()
+        if self.mode == "dymerge_lag":
+            candidates = self._lag_candidates(candidates, running, available, errors)
+        else:
+            resident, cold = [], []
+            for candidate in candidates:
+                request_id, request, _ = candidate
+                key = _key(request)
+                keys = (
+                    tuple(atom for atom, _ in _atoms(key))
+                    if self.direct_multi
+                    else (key,)
+                )
+                target = (
+                    resident
+                    if all(self._ready_event(k) is not None for k in keys)
+                    else cold
+                )
+                target.append(candidate)
+            # Pin all immediate hits before cold preparation can evict anything.
+            candidates = resident + cold[: self.config.prefetch_window]
         for request_id, request, urgent in candidates:
             if request_id in errors:
                 continue
+            self._blocked_since.setdefault(request_id, monotonic())
             try:
                 prepared = self._prepare(request_id, request, prefetched=bool(running))
-                if urgent and not prepared:
-                    # Protect running work. Drop speculative reservations so the
-                    # oldest waiter can claim space as events finish.
-                    for waiting_id in self._bindings.keys() - (running | {request_id}):
-                        self._release(waiting_id)
-                    prepared = self._prepare(
-                        request_id, request, prefetched=bool(running)
-                    )
-                self._blocked_since.setdefault(request_id, monotonic())
-                if urgent and not prepared:
+                if urgent and not prepared and self.mode != "dymerge_lag":
                     break
             except ValueError as error:
                 errors[request_id] = str(error)
@@ -511,7 +560,68 @@ class AsymWorkerRuntime:
         for request_id in errors:
             self._release(request_id)
             self._finish_wait(request_id)
+        if self.mode == "dymerge_lag":
+            selected = (*running, *(request_id for request_id, _, _ in candidates))
+            ready = {
+                request_id: ready[request_id]
+                for request_id in selected
+                if request_id in ready
+            }
         return ready, errors
+
+    def _lag_candidates(self, candidates, running, available, errors):
+        from vllm.lora.asym.scheduler_ext import lag_order
+
+        valid = []
+        for candidate in candidates:
+            request_id, request, _ = candidate
+            try:
+                key = _key(request)
+                self._validate(request, key)
+                valid.append((candidate, {atom for atom, _ in _atoms(key)}))
+            except ValueError as error:
+                errors[request_id] = str(error)
+
+        active = {
+            key
+            for request_id in running
+            if request_id in self._bindings
+            for key in self._bindings[request_id].keys
+        }
+        selected = lag_order(
+            valid,
+            set(self._ready),
+            active,
+            self.slot_count,
+            self.slot_count if available is None else available,
+        )
+        retained = running | {candidate[0] for candidate in selected}
+        for request_id in self._bindings.keys() - retained:
+            self._release(request_id)
+        return selected
+
+    def asym_reset_state(self) -> None:
+        self.prep.asym_reset_state()
+        bindings = (*self._bindings.values(), *self._retiring)
+        for binding in bindings:
+            if binding.compute_event is not None:
+                binding.compute_event.synchronize()
+        with torch.cuda.stream(self.stream):
+            self.storage.pool.zero_()
+            self.workspace.reset_recipes()
+        self.stream.synchronize()
+        self.cache.asym_reset_state()
+        self._bindings.clear()
+        self._retiring.clear()
+        self._jobs.clear()
+        self._preparing.clear()
+        self._ready.clear()
+        self._failures.clear()
+        self._request_errors.clear()
+        self._observed.clear()
+        self._dedup.clear()
+        self._blocked_since.clear()
+        self.metrics.asym_reset_state()
 
     def _finish_wait(self, request_id: str) -> None:
         start = self._blocked_since.pop(request_id, None)

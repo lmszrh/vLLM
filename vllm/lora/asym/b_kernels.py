@@ -11,13 +11,15 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 @triton.jit
 def _direct_b(
-    packed,
+    base_ptr,
+    z_ptr,
     b,
     output,
     slots,
     weights,
     counts,
-    PACKED_WIDTH: tl.constexpr,
+    BASE_STRIDE: tl.constexpr,
+    Z_STRIDE: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
     OUTPUT_OFFSET: tl.constexpr,
     OUTPUT_SLICE: tl.constexpr,
@@ -33,11 +35,11 @@ def _direct_b(
     rank = tl.arange(0, TILE_K)
     out_col = OUTPUT_OFFSET + col
     out_mask = col < OUTPUT_SLICE
-    base = tl.load(packed + row * PACKED_WIDTH + out_col, out_mask, 0).to(tl.float32)
+    base = tl.load(base_ptr + row * BASE_STRIDE + out_col, out_mask, 0).to(tl.float32)
     count = tl.load(counts + row)
     delta = tl.full((TILE_N,), 0, tl.float32)
     if count != 0:
-        z = tl.load(packed + row * PACKED_WIDTH + A_OFFSET + rank, rank < RANK, 0).to(
+        z = tl.load(z_ptr + row * Z_STRIDE + A_OFFSET + rank, rank < RANK, 0).to(
             tl.float32
         )
         for index in range(count):
@@ -221,11 +223,13 @@ def _augmented_projection(
             tile_n = 16 if rank >= 128 else 32
             _direct_b[(rows, triton.cdiv(width, tile_n))](
                 packed,
+                packed,
                 b,
                 output,
                 recipe_slots,
                 recipe_weights,
                 recipe_counts,
+                packed_width,
                 *arguments,
                 recipe_slots.shape[1],
                 tile_n,
@@ -332,3 +336,102 @@ direct_register_custom_op(
 )
 
 storage_lora = torch.ops.vllm.asym_storage_lora
+
+
+@torch.inference_mode()
+def _dense_lora(
+    x: torch.Tensor,
+    output: torch.Tensor,
+    scratch: torch.Tensor,
+    a_weight: torch.Tensor,
+    b_weights: list[torch.Tensor],
+    slots: torch.Tensor,
+    weights: torch.Tensor,
+    counts: torch.Tensor,
+    grouped_rows: torch.Tensor,
+    grouped_counts: torch.Tensor,
+    grouped_starts: torch.Tensor,
+    group_ids: torch.Tensor,
+    native_no_lora: torch.Tensor,
+    native_active: torch.Tensor,
+    direct_max_m: int,
+) -> None:
+    rows, width = output.shape
+    rank = b_weights[0].shape[-1]
+    features = scratch[: rows * a_weight.shape[0]].view(rows, a_weight.shape[0])
+    # F.linear without bias is mm(x, A.T); out reuses workspace storage.
+    torch.mm(x, a_weight.t(), out=features)
+    z = features.view(rows, len(b_weights), rank).transpose(0, 1)
+
+    if rows > direct_max_m:
+        lora_expand(
+            z,
+            b_weights,
+            output,
+            slots[:rows, 0],
+            grouped_rows[:rows],
+            grouped_counts,
+            grouped_starts,
+            group_ids,
+            native_no_lora,
+            native_active,
+            add_inputs=True,
+            static_grid=True,
+        )
+        return
+
+    offset = 0
+    tile_n = 16 if rank >= 128 else 32
+    for i, b in enumerate(b_weights):
+        out_slice = b.shape[-2]
+        _direct_b[(rows, triton.cdiv(out_slice, tile_n))](
+            output,
+            z[i],
+            b,
+            output,
+            slots,
+            weights,
+            counts,
+            width,
+            features.shape[1],
+            width,
+            offset,
+            out_slice,
+            0,
+            b.stride(0),
+            rank,
+            slots.shape[1],
+            tile_n,
+            triton.next_power_of_2(rank),
+        )
+        offset += out_slice
+
+
+def _dense_lora_fake(
+    x: torch.Tensor,
+    output: torch.Tensor,
+    scratch: torch.Tensor,
+    a_weight: torch.Tensor,
+    b_weights: list[torch.Tensor],
+    slots: torch.Tensor,
+    weights: torch.Tensor,
+    counts: torch.Tensor,
+    grouped_rows: torch.Tensor,
+    grouped_counts: torch.Tensor,
+    grouped_starts: torch.Tensor,
+    group_ids: torch.Tensor,
+    native_no_lora: torch.Tensor,
+    native_active: torch.Tensor,
+    direct_max_m: int,
+) -> None:
+    return
+
+
+direct_register_custom_op(
+    op_name="asym_dense_lora",
+    op_func=_dense_lora,
+    mutates_args=["output", "scratch"],
+    fake_impl=_dense_lora_fake,
+)
+
+dense_lora = torch.ops.vllm.asym_dense_lora

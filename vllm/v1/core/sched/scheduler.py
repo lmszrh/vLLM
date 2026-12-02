@@ -532,7 +532,11 @@ class Scheduler(SchedulerInterface):
         asym_errors = None
         if asym is not None:
             priority, asym_errors = asym.update(
-                self.waiting, self.running, self.requests, len(preempted_reqs)
+                self.waiting,
+                self.running,
+                self.requests,
+                len(preempted_reqs),
+                self.max_num_running_reqs,
             )
             aged.extend(priority)
 

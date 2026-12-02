@@ -47,13 +47,13 @@ def allocate_factor_layout(
 ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
     """Allocate one A and record each B shape before allocating the slab."""
     dtype = layer.lora_config.lora_dtype
+    shared_a = torch.zeros(
+        (len(output_sizes), rank, layer.input_size), dtype=dtype, device=layer.device
+    )
+    if layer.lora_config.asym_mode == "shared_a_dense":
+        layer.asym_dense_a = shared_a.flatten(0, 1)
     return (
-        tuple(
-            torch.zeros(
-                (1, 1, rank, layer.input_size), dtype=dtype, device=layer.device
-            )
-            for _ in output_sizes
-        ),
+        tuple(part.unsqueeze(0).unsqueeze(0) for part in shared_a.unbind()),
         tuple(
             torch.empty(
                 (1, 1, output_size, layer.lora_config.max_lora_rank),

@@ -36,6 +36,7 @@ class ProjectionWorkspace:
         *,
         direct_multi: bool = False,
         storage_only: bool = False,
+        dense: bool = False,
     ) -> None:
         layers = tuple(layers)
         self.max_tokens = max_tokens
@@ -43,6 +44,7 @@ class ProjectionWorkspace:
         self.slot_count = slot_count
         self.direct_multi = direct_multi
         self.storage_only = storage_only
+        self.dense = dense
         self.recipe_slots = torch.zeros(
             (max_tokens, max_k), dtype=torch.int32, device=device
         )
@@ -90,6 +92,18 @@ class ProjectionWorkspace:
             dtype=torch.float32,
             device=device,
         )
+
+    def reset_recipes(self) -> None:
+        for tensor in (
+            self.recipe_slots,
+            self.recipe_weights,
+            self.recipe_counts,
+            self.grouped_rows,
+            self.grouped_weights,
+            self.grouped_counts,
+            self.grouped_starts,
+        ):
+            tensor.zero_()
 
     def update(self, recipes: Sequence[Sequence[tuple[int, float]]]) -> None:
         """Enqueue metadata for every real row and clear all graph padding rows."""
@@ -209,6 +223,40 @@ class StorageProjection:
         return output
 
 
+@dataclass
+class DenseProjection:
+    layer: "BaseLinearLayerWithLoRA"
+    a_weight: torch.Tensor
+    b_weights: list[torch.Tensor]
+    workspace: ProjectionWorkspace
+    direct_max_m: int
+
+    def __call__(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        from vllm.lora.asym.b_kernels import dense_lora
+
+        base = self.layer.base_layer
+        output = base.quant_method.apply(base, x, bias)
+        workspace = self.workspace
+        dense_lora(
+            x.view(-1, x.shape[-1]),
+            output.view(-1, output.shape[-1]),
+            workspace.packed_scratch,
+            self.a_weight,
+            self.b_weights,
+            workspace.recipe_slots,
+            workspace.recipe_weights,
+            workspace.recipe_counts,
+            workspace.grouped_rows,
+            workspace.grouped_counts,
+            workspace.grouped_starts,
+            workspace.group_ids,
+            workspace.native_no_lora,
+            workspace.native_active,
+            self.direct_max_m,
+        )
+        return output
+
+
 @torch.inference_mode()
 def install_augmented_projections(
     layers: Iterable["BaseLinearLayerWithLoRA"],
@@ -221,12 +269,22 @@ def install_augmented_projections(
     from vllm.lora.ops.triton_ops.utils import _get_lora_a_ptr, _get_lora_b_ptr
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
-    if workspace.direct_multi != (mode == "direct_sa"):
+    if workspace.direct_multi != (mode in ("direct_sa", "dymerge_lag")):
         raise ValueError("Asym workspace and projection mode disagree.")
     if workspace.storage_only != (mode == "shared_a_storage"):
         raise ValueError("Asym workspace and storage mode disagree.")
 
     layers = tuple(layers)
+    if workspace.dense != (mode == "shared_a_dense"):
+        raise ValueError("Asym workspace and dense mode disagree.")
+    if workspace.dense:
+        for layer in layers:
+            b_weights = list(layer.lora_b_stacked)
+            _get_lora_b_ptr(b_weights, 0, workspace.packed_scratch.device)
+            layer.asym_projection = DenseProjection(
+                layer, layer.asym_dense_a, b_weights, workspace, b_direct_max_m
+            )
+        return
     if workspace.storage_only:
         for layer in layers:
             a_weights = list(layer.lora_a_stacked)

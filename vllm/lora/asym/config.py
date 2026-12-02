@@ -11,6 +11,8 @@ AsymMode = Literal[
     "off",
     "shared_a_storage",
     "shared_a_aug",
+    "shared_a_dense",
+    "dymerge_lag",
     "direct_sa",
     "cpu_full",
     "gpu_full",
@@ -34,6 +36,7 @@ class AsymConfig:
     eviction_policy: Literal["value", "lru"] = "value"
     merge_placement: Literal["auto", "cpu", "gpu"] = "auto"
     starvation_threshold_ms: float = Field(default=2000.0, ge=0, allow_inf_nan=False)
+    lag_theta_ms: float = Field(default=1000.0, ge=0, allow_inf_nan=False)
     prefetch_window: int = Field(default=16, ge=1)
     t_h2d_ms: float = Field(default=0.6, ge=0, allow_inf_nan=False)
     t_cpu_merge_per_b_ms: float = Field(default=0.5, ge=0, allow_inf_nan=False)

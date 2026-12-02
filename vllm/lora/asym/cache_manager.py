@@ -36,6 +36,9 @@ class _History:
             return None
         return events
 
+    def clear(self) -> None:
+        self._events.clear()
+
     def count(self, key: ObjectKey, now: float) -> int:
         return len(self._recent(key, now) or ())
 
@@ -292,6 +295,15 @@ class AsymCacheManager:
         del self._entries[key]
         del self._owners[entry.slot]
         return True
+
+    def asym_reset_state(self) -> None:
+        self._entries.clear()
+        self._owners.clear()
+        self._sequence = 0
+        self._persistent = set(range(self.persistent_slots))
+        self._ephemeral_slots = set(range(self.persistent_slots, self.slot_count))
+        self._combo_hits.clear()
+        self._atom_fanout.clear()
 
     def snapshot(self) -> dict[ObjectKey, CacheEntry]:
         return {key: replace(entry) for key, entry in self._entries.items()}

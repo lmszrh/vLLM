@@ -26,6 +26,9 @@ class AsymMetrics:
                 "prep_blocked_ms",
                 "in_flight_dedup_hits",
                 "preemptions",
+                "scheduler_ctrl_ms",
+                "prep_exposed_wait_ms",
+                "gpu_step_exec_ms",
             ),
             0,
         )
@@ -39,6 +42,11 @@ class AsymMetrics:
     def snapshot(self) -> dict[str, int | float]:
         with self._lock:
             return self._counters.copy()
+
+    def asym_reset_state(self) -> None:
+        with self._lock:
+            for name in self._counters:
+                self._counters[name] = 0
 
     def to_json(self) -> str:
         return json.dumps(self.snapshot(), sort_keys=True)

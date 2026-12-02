@@ -320,4 +320,6 @@ class CUDAGraphWrapper:
         # from pre-capture prefetches are satisfied.
         get_offloader().sync_prev_onload()
         entry.cudagraph.replay()
+        if compilation_counter.track_replays:
+            compilation_counter.num_cudagraph_replays += 1
         return entry.output

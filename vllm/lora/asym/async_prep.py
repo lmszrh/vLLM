@@ -96,16 +96,21 @@ class AsyncPrepManager:
             raise RuntimeError(f"Asym preparation is still in flight for {key!r}")
         self._ready.pop(key, None)
 
+    def asym_reset_state(self) -> None:
+        """Drain submitted writes before reusing the same physical slots."""
+        for future in self._active.values():
+            try:
+                result = future.result()
+            except Exception:
+                # Preparation drains any partial writes before returning an error.
+                continue
+            if result.event is not None:
+                result.event.synchronize()
+        self._active.clear()
+        self._ready.clear()
+
     def shutdown(self) -> None:
         self._closed = True
         if self._executor is not None:
             self._executor.shutdown(wait=True)
-        # Preserve H2D sources until transfers finish even when the engine stops
-        # before the scheduler next polls them.
-        for future in self._active.values():
-            if future.exception() is None:
-                result = future.result()
-                if result.event is not None:
-                    result.event.synchronize()
-        self._active.clear()
-        self._ready.clear()
+        self.asym_reset_state()

@@ -154,6 +154,7 @@ class EngineCore:
         lora = vllm_config.lora_config
         asym_enabled = lora is not None and lora.asym_mode != "off"
         if asym_enabled:
+            from vllm.lora.asym.eval_observer import EvalObserver
             from vllm.lora.asym.integration import SchedulerAsym
             from vllm.v1.core.sched.scheduler import Scheduler as V1Scheduler
 
@@ -161,6 +162,7 @@ class EngineCore:
                 raise ValueError("Asym requires the vLLM V1 scheduler")
             assert lora is not None and lora.asym_config is not None
             self.scheduler.asym = SchedulerAsym(lora.asym_config, self._asym_prepare)
+            self._asym_eval_observer = EvalObserver()
         self.use_spec_decode = vllm_config.speculative_config is not None
         if self.scheduler.connector is not None:  # type: ignore
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
@@ -397,7 +399,10 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        observer = getattr(self, "_asym_eval_observer", None)
+        start = time.monotonic() if observer is not None else 0.0
         scheduler_output = self.scheduler.schedule()
+        scheduled_at = time.monotonic() if observer is not None else 0.0
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
@@ -407,6 +412,16 @@ class EngineCore:
             model_output = future.result()
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+
+        if observer is not None:
+            running, waiting = self.scheduler.get_request_counts()
+            observer.record(
+                scheduler_output.total_num_scheduled_tokens,
+                running,
+                waiting,
+                (scheduled_at - start) * 1000,
+                (time.monotonic() - scheduled_at) * 1000,
+            )
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -454,8 +469,19 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
+        observer = getattr(self, "_asym_eval_observer", None)
         if self.scheduler.has_requests():
+            start = time.monotonic() if observer is not None else 0.0
             scheduler_output = self.scheduler.schedule()
+            if observer is not None:
+                scheduled_at = time.monotonic()
+                running, waiting = self.scheduler.get_request_counts()
+                observer.pending[id(scheduler_output)] = (
+                    start,
+                    scheduled_at,
+                    running,
+                    waiting,
+                )
             exec_future = self.model_executor.execute_model(
                 scheduler_output, non_block=True
             )
@@ -511,6 +537,18 @@ class EngineCore:
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
 
+        if observer is not None:
+            start, scheduled_at, running, waiting = observer.pending.pop(
+                id(scheduler_output)
+            )
+            observer.record(
+                scheduler_output.total_num_scheduled_tokens,
+                running,
+                waiting,
+                (scheduled_at - start) * 1000,
+                (time.monotonic() - scheduled_at) * 1000,
+            )
+
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
@@ -544,9 +582,9 @@ class EngineCore:
 
         return engine_core_outputs, model_executed
 
-    def _asym_prepare(self, candidates, running, live, preemptions):
+    def _asym_prepare(self, candidates, running, live, preemptions, available):
         (result,) = self.model_executor.collective_rpc(
-            "asym_prepare", args=(candidates, running, live, preemptions)
+            "asym_prepare", args=(candidates, running, live, preemptions, available)
         )
         return result
 
@@ -746,6 +784,47 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        if method == "asym_eval_observer":
+            if self.batch_queue is not None:
+                raise ValueError("Evaluation observer requires async_scheduling=False")
+            if args and args[0]:
+                from vllm.lora.asym.eval_observer import EvalObserver
+
+                self._asym_eval_observer = EvalObserver()
+                self.model_executor.collective_rpc("asym_eval_replays", args=(True,))
+            observer = self._asym_eval_observer
+            result = observer.snapshot()
+            result["num_gpu_blocks"] = self.vllm_config.cache_config.num_gpu_blocks
+            result["kv_capacity_tokens"] = (
+                result["num_gpu_blocks"] * self.vllm_config.cache_config.block_size
+            )
+            result["cuda_graph_replays"] = sum(
+                self.model_executor.collective_rpc("asym_eval_replays")
+            )
+            return [result]
+        if method == "asym_metrics":
+            (metrics,) = self.model_executor.collective_rpc(
+                method, timeout, args, kwargs
+            )
+            if observer := getattr(self, "_asym_eval_observer", None):
+                summary = observer.snapshot()
+                sync_wait = metrics["prep_exposed_wait_ms"]
+                metrics["scheduler_ctrl_ms"] = max(
+                    0.0, summary["scheduler_ctrl_ms"] - sync_wait
+                )
+                metrics["prep_exposed_wait_ms"] += summary["empty_wait_ms"]
+                metrics["gpu_step_exec_ms"] = summary["gpu_step_exec_ms"]
+            return [metrics]
+        if method == "asym_reset_state":
+            asym = getattr(self.scheduler, "asym", None)
+            if asym is None:
+                raise ValueError("Asym is disabled")
+            if any(self.scheduler.get_request_counts()) or self.batch_queue:
+                raise RuntimeError("Asym state reset requires an idle engine")
+            result = self.model_executor.collective_rpc(method, timeout, args, kwargs)
+            asym.asym_reset_state()
+            self._asym_eval_observer = type(self._asym_eval_observer)()
+            return result
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:

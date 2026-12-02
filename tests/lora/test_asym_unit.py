@@ -363,7 +363,9 @@ def test_asym_worker_holds_slots_until_compute_retires(monkeypatch) -> None:
     monkeypatch.setattr(
         asym_runtime,
         "ProjectionWorkspace",
-        lambda *_, **__: SimpleNamespace(update=copies.append),
+        lambda *_, **__: SimpleNamespace(
+            update=copies.append, reset_recipes=lambda: None
+        ),
     )
     monkeypatch.setattr(asym_runtime, "install_augmented_projections", lambda *_: None)
     runner = SimpleNamespace(
@@ -413,6 +415,18 @@ def test_asym_worker_holds_slots_until_compute_retires(monkeypatch) -> None:
         torch.testing.assert_close(
             runtime.storage.pool[1], torch.full((4,), 0.25, dtype=torch.bfloat16)
         )
+        runtime.config.prefetch_window = 1
+        cold = LoRARequest("cold", 1, "unused")
+        recipes, errors = runtime.synchronize(
+            [("cold", cold, False), ("c", other, False)], {"b"}, {"b", "c", "cold"}, 0
+        )
+        assert "c" in recipes
+        runtime.asym_reset_state()
+        assert not runtime.cache.snapshot()
+        assert not runtime._ready and not runtime._bindings
+        assert not runtime.storage.pool.count_nonzero()
+        assert not any(runtime.metrics.snapshot().values())
+        assert 1 in runtime.storage.bank
     finally:
         runtime.shutdown()
 
@@ -495,3 +509,72 @@ def test_asym_custom_op_fake_impls() -> None:
             )
             is None
         )
+
+
+def test_dymerge_lag_fifo_capacity_and_greedy():
+    from vllm.lora.asym.scheduler_ext import AsymSchedulerExt, lag_order
+
+    scheduler = AsymSchedulerExt(AsymConfig(mode="dymerge_lag", lag_theta_ms=1000))
+    scheduler.select([("aged", 1)], now=0.0)
+    candidates = scheduler.select(
+        [("cold", 2), ("aged", 1), ("hit", 3)], now=1.01, bounded=False
+    )
+    atoms = {1: {2}, 2: {3, 4}, 3: {1, 2}}
+    selected = lag_order([(c, atoms[c[1]]) for c in candidates], {1}, {1}, 3, 2)
+    assert [c[0] for c in selected] == ["aged", "hit"]
+    assert not lag_order([(("aged", 1, True), {2, 3})], {1}, {1}, 2, 1)
+
+
+def test_asym_atomic_reservation_and_reset():
+    config = AsymConfig(mode="dymerge_lag", b_cache_slots=2)
+    cache = AsymCacheManager(config, 2)
+    cache.reserve(1)
+    cache.pin(1)
+    before = cache.snapshot()
+    assert cache.reserve_many((2, 3)) is None
+    assert cache.snapshot() == before
+    assert cache.reserve_many((1, 2)) is not None
+    cache.asym_reset_state()
+    assert not cache.snapshot()
+    assert cache.reserve_many((2, 3)) is not None
+
+
+def test_dense_projection_uses_shared_workspace(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.lora.asym import b_kernels
+    from vllm.lora.asym.augmented_proj import DenseProjection
+
+    a = torch.ones(1, 4)
+    b = torch.ones(3, 1)
+    x = torch.arange(8.0).view(2, 4)
+    w = torch.arange(12.0).view(3, 4)
+    scratch = torch.zeros(10)
+    base = SimpleNamespace(
+        quant_method=SimpleNamespace(
+            apply=lambda _base, inputs, bias: torch.nn.functional.linear(
+                inputs, w, bias
+            )
+        )
+    )
+    ws = SimpleNamespace(packed_scratch=scratch)
+    for name in (
+        "recipe_slots",
+        "recipe_weights",
+        "recipe_counts",
+        "grouped_rows",
+        "grouped_counts",
+        "grouped_starts",
+        "group_ids",
+        "native_no_lora",
+        "native_active",
+    ):
+        setattr(ws, name, torch.zeros(1))
+
+    def dense(inputs, output, temporary, aa, bb, *_):
+        torch.mm(inputs, aa.t(), out=temporary[:2].view(2, 1))
+        output.add_(temporary[:2].view(2, 1) @ bb[0].t())
+
+    monkeypatch.setattr(b_kernels, "dense_lora", dense)
+    projection = DenseProjection(SimpleNamespace(base_layer=base), a, [b], ws, 256)
+    torch.testing.assert_close(projection(x, None), x @ w.t() + x @ a.t() @ b.t())

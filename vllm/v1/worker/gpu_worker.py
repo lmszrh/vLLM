@@ -815,10 +815,24 @@ class Worker(WorkerBase):
     def execute_dummy_batch(self) -> None:
         self.model_runner._dummy_run(1, uniform_decode=True)
 
-    def asym_prepare(self, candidates, running, live, preemptions):
+    def asym_prepare(self, candidates, running, live, preemptions, available):
         return self.model_runner.asym_runtime.synchronize(
-            candidates, running, live, preemptions
+            candidates, running, live, preemptions, available
         )
+
+    def asym_eval_replays(self, reset=False):
+        from vllm.compilation.counter import compilation_counter
+
+        if reset:
+            compilation_counter.track_replays = True
+            compilation_counter.num_cudagraph_replays = 0
+        return compilation_counter.num_cudagraph_replays
+
+    def asym_reset_state(self):
+        from vllm.compilation.counter import compilation_counter
+
+        self.model_runner.asym_runtime.asym_reset_state()
+        compilation_counter.num_cudagraph_replays = 0
 
     def asym_metrics(self):
         return self.model_runner.asym_runtime.metrics.snapshot()

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
@@ -15,7 +16,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 Prepare = Callable[
-    [list[tuple[str, "LoRARequest", bool]], set[str], set[str], int],
+    [list[tuple[str, "LoRARequest", bool]], set[str], set[str], int, int],
     tuple[dict[str, BRecipe], dict[str, str]],
 ]
 
@@ -65,6 +66,11 @@ class SchedulerAsym:
         self.policy = AsymSchedulerExt(config)
         self.prepare = prepare
         self._known: set[str] = set()
+        self._lag = config.mode == "dymerge_lag"
+
+    def asym_reset_state(self) -> None:
+        self.policy.forget(self._known)
+        self._known.clear()
 
     def update(
         self,
@@ -72,9 +78,11 @@ class SchedulerAsym:
         running: Iterable["Request"],
         live: dict[str, "Request"],
         preemptions: int,
+        max_running: int,
     ) -> tuple[list["Request"], dict[str, str]]:
         from vllm.v1.request import RequestStatus
 
+        running = tuple(running)
         waiting_by_id = {
             request.request_id: request
             for request in waiting
@@ -94,15 +102,30 @@ class SchedulerAsym:
         if not self._known and not finished and not preemptions:
             return [], {}
 
+        ordered = list(waiting_by_id.values())
+        if self._lag:
+            ordered.sort(key=lambda request: request.arrival_time)
+        now = time.monotonic()
+        wall_to_monotonic = now - time.time()
         candidates = self.policy.select(
-            (
-                (request_id, request.lora_request)
-                for request_id, request in waiting_by_id.items()
-            ),
+            ((request.request_id, request.lora_request) for request in ordered),
+            now=now,
             include_ready=True,
+            arrivals={
+                r.request_id: r.arrival_time + wall_to_monotonic for r in ordered
+            },
+            bounded=False,
         )
-        ready, errors = self.prepare(candidates, running_ids, self._known, preemptions)
+        ready, errors = self.prepare(
+            candidates,
+            running_ids,
+            self._known,
+            preemptions,
+            max_running - len(running),
+        )
         self.policy.update_ready(ready)
+        if self._lag:
+            return [waiting_by_id[key] for key in ready if key in waiting_by_id], errors
         aged = [
             waiting_by_id[request_id]
             for request_id in self.policy.prioritize(waiting_by_id)
