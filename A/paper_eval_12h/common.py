@@ -53,6 +53,17 @@ def adapter_paths(pool):
     return paths
 
 
+def resolve_adapter_pool(directory, model):
+    """Reuse an explicit pool, or prepare the default pool if needed."""
+    if directory is None:
+        return DEFAULT_POOL, ensure_pool(DEFAULT_POOL, model)
+    pool = directory.expanduser().resolve()
+    paths = adapter_paths(pool)
+    if not paths:
+        raise ValueError(f"Expected all 256 Shared-A adapters in {pool}")
+    return pool, paths
+
+
 def ensure_pool(pool, model):
     """Generate PEFT adapters using model configuration only."""
     if paths := adapter_paths(pool):

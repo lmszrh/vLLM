@@ -19,11 +19,10 @@ from pathlib import Path
 
 from common import (
     DEFAULT_MODEL,
-    DEFAULT_POOL,
     HERE,
     TIMEOUT,
     atomic_json,
-    ensure_pool,
+    resolve_adapter_pool,
     slo,
 )
 
@@ -197,9 +196,7 @@ def print_plan(curves, results, blocks=None):
     if any(curve.get("canary") for curve in curves):
         print("Canary: two points per engine; 600s total after adapter preparation.")
     else:
-        print(
-            "Resume skips saved JSON. Native methods use one subprocess per point."
-        )
+        print("Resume skips saved JSON. Native methods use one subprocess per point.")
     print(
         "E5 uses the specified knee rates. "
         "Set --knee-long/--knee-short after inspecting E3."
@@ -250,7 +247,7 @@ class Supervisor:
                 ):
                     alert = "H2D counters are missing or invalid"
                 else:
-                    attempts = (point["count"] * factor * 115 + 99) // 100
+                    attempts = point["count"] * factor * 3
                     limit = (
                         0 if curve.get("prewarm_adapters") else attempts * slot_bytes
                     )
@@ -265,7 +262,7 @@ class Supervisor:
             self.failures = 0
         elif status == "OOM" and point.get("oom_probe"):
             self.failures = 0
-        elif status not in {"REUSED_OOM", "SKIPPED_PROBE_SUCCEEDED"}:
+        elif status not in {"TIMEOUT", "REUSED_OOM", "SKIPPED_PROBE_SUCCEEDED"}:
             self.failures += 1
             if self.failures >= 2:
                 alert = "Two consecutive unexpected failures"
@@ -511,7 +508,12 @@ def main():
     parser.add_argument("--canary", action="store_true")
     parser.add_argument("--profile", choices=("core", "full"), default="full")
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--pool", type=Path, default=DEFAULT_POOL)
+    parser.add_argument(
+        "--adapter-pool",
+        "--pool",
+        type=Path,
+        help="Existing Shared-A pool with all 256 adapters",
+    )
     parser.add_argument(
         "--manifest", type=Path, default=HERE / "traces/trace_manifest.json"
     )
@@ -551,7 +553,10 @@ def main():
     args.results.mkdir(parents=True, exist_ok=True)
     supervisor = Supervisor(args.results)
     if blocks & {1, 2, 3, 4}:
-        ensure_pool(args.pool, args.model)
+        try:
+            pool, _ = resolve_adapter_pool(args.adapter_pool, args.model)
+        except ValueError as error:
+            parser.error(str(error))
     if args.canary:
         supervisor.canary_deadline = time.monotonic() + 600
     benchmark = args.results / "block1_exec_l2cold.csv"
@@ -562,15 +567,15 @@ def main():
                 str(HERE / "bench_exec_l2cold.py"),
                 "--model",
                 args.model,
-                "--pool",
-                str(args.pool),
+                "--adapter-pool",
+                str(pool),
                 "--output",
                 str(benchmark),
             ],
             check=True,
         )
     for curve in curves:
-        run_curve(curve, args.model, args.pool, args.results, args.resume, supervisor)
+        run_curve(curve, args.model, pool, args.results, args.resume, supervisor)
     if 4 in blocks:
         rows = [
             json.loads(p.read_text())

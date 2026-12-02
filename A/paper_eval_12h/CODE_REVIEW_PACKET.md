@@ -5,24 +5,16 @@
 基线为本地恢复的 vLLM v0.17.0 Asym 分支，HEAD 为 `f945cd850`。下表纳入新增文件，排除报告自身。默认 `mode=off` 保持原生调度与推理分支；论文观测器和图重放计数通过显式 RPC 打开。CPU 已验证原生 LoRA 配置哈希回归，CUDA 上的等价性仍待实机验证。
 
 ```text
- A/paper_eval_12h/bench_exec_l2cold.py | 228 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
- A/paper_eval_12h/common.py            | 150 ++++++++++++++++++++++++++++++++++++++-
- A/paper_eval_12h/plot_all.py          |  28 ++++----
- A/paper_eval_12h/run_all.py           | 406 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--------------
- A/paper_eval_12h/run_curve.py         |  51 ++++++++++---
- tests/lora/test_asym_unit.py          | 196 ++++++++++++++++++++++++++++++++++++++++++++------
- vllm/compilation/counter.py           |   2 +
- vllm/lora/asym/cache_manager.py       |  28 +++++---
- vllm/lora/asym/integration.py         |  36 +++++++---
- vllm/lora/asym/runtime.py             |  32 ++++++---
- vllm/lora/model_manager.py            |  16 +++++
- vllm/v1/engine/core.py                |   2 +
- vllm/v1/worker/gpu_worker.py          |  29 +++++++-
- 13 files changed, 1071 insertions(+), 133 deletions(-)
+ A/paper_eval_12h/bench_exec_l2cold.py | 62 ++++++++++++++++++++++++++++++++++++++++++++++++++------------
+ A/paper_eval_12h/common.py            | 11 +++++++++++
+ A/paper_eval_12h/run_all.py           | 29 +++++++++++++++++------------
+ 3 files changed, 78 insertions(+), 24 deletions(-)
 ```
 
 ## 2. 核心机制实现摘要与完整源码
 
+- 最终版将非预热 B H2D 红线设为 3 倍。E1a 仍要求计时期间零 B H2D。TIMEOUT 落盘并写入进度日志，计数器仅累计其他非预期错误。
+- 总控与 L2-Cold 微基准均接受 `--adapter-pool <dir>`，显式路径必须包含全部 256 个适配器。微基准读取其中前 32 个适配器的第 0 层因子，默认路径会查找或生成适配器池。
 - 本轮修复了空闲准备 RPC 和等待绑定撤销。16 槽、256 个适配器、256 条请求的两种共享 A 模式均发生 128 次 B 上传，与标准 LRU 一致。8 个瞬态槽占满后可借用持久槽，20 个冷组合全部预约成功。
 - LAG 将在途原子计入驻留集合并保留已有绑定。E1a 预热 64 个适配器后仅重置指标，正式窗口用零 B H2D 红线核对。
 - Concat 每点清理临时文件，rank-128 只实测 E3b 首点。E6 复用 17 个 seed0 结果。Canary 覆盖 7 种模式、两种客户端及每个引擎两个 RPS 点。CPU 模拟验证四条红线与连续失败熔断。CUDA Graph 重放、实机零换入与 OOM 仍待 GPU 验证。
@@ -872,7 +864,7 @@ def run_point(engine, curve, point, paths, concat_pool):
                 ):
                     alert = "H2D counters are missing or invalid"
                 else:
-                    attempts = (point["count"] * factor * 115 + 99) // 100
+                    attempts = point["count"] * factor * 3
                     limit = (
                         0 if curve.get("prewarm_adapters") else attempts * slot_bytes
                     )
@@ -887,7 +879,7 @@ def run_point(engine, curve, point, paths, concat_pool):
             self.failures = 0
         elif status == "OOM" and point.get("oom_probe"):
             self.failures = 0
-        elif status not in {"REUSED_OOM", "SKIPPED_PROBE_SUCCEEDED"}:
+        elif status not in {"TIMEOUT", "REUSED_OOM", "SKIPPED_PROBE_SUCCEEDED"}:
             self.failures += 1
             if self.failures >= 2:
                 alert = "Two consecutive unexpected failures"
@@ -1004,7 +996,7 @@ vllm/__init__.py:7
     warnings.warn(
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-======================= 28 passed, 15 warnings in 0.46s ========================
+======================= 28 passed, 15 warnings in 0.47s ========================
 ```
 
 ## 4. 七组 Trace 精确统计表

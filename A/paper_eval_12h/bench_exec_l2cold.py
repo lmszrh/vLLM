@@ -9,13 +9,33 @@ import csv
 import statistics
 from pathlib import Path
 
-from common import DEFAULT_MODEL, DEFAULT_POOL, HERE
+from common import DEFAULT_MODEL, HERE, resolve_adapter_pool
 
 METHODS = ("native_indep_a", "shared_a_storage", "shared_a_dense", "shared_a_aug")
 SIZES = (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048)
 
 
-def measure(model):
+def layer_zero_factors(paths, projections, slots):
+    """Read only layer-zero factors for the active benchmark slots."""
+    from safetensors import safe_open
+
+    shared = {}
+    factors = {name: [] for name in projections}
+    prefix = "base_model.model.model.layers.0."
+    for atom in range(1, slots + 1):
+        adapter = Path(paths[atom]) / "adapter_model.safetensors"
+        with safe_open(adapter, framework="pt", device="cpu") as file:
+            for name in projections:
+                a = file.get_tensor(f"{prefix}{name}.lora_A.weight")
+                if atom == 1:
+                    shared[name] = a
+                elif not a.equal(shared[name]):
+                    raise ValueError(f"Adapter {atom} does not share A for {name}")
+                factors[name].append(file.get_tensor(f"{prefix}{name}.lora_B.weight"))
+    return shared, factors
+
+
+def measure(model, paths):
     from types import SimpleNamespace
 
     import torch
@@ -42,11 +62,20 @@ def measure(model):
         (intermediate, (hidden,)),
     )
     rank, slots, layers = 16, 32, 28
+    projection_names = (
+        ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+        ("self_attn.o_proj",),
+        ("mlp.gate_proj", "mlp.up_proj"),
+        ("mlp.down_proj",),
+    )
+    shared_a, adapter_b = layer_zero_factors(
+        paths, [name for names in projection_names for name in names], slots
+    )
     device, dtype = "cuda", torch.bfloat16
     random = torch.Generator(device=device).manual_seed(101)
     flush = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
     proj = []
-    for in_width, slices in shapes:
+    for (in_width, slices), names in zip(shapes, projection_names, strict=True):
         width = sum(slices)
         w = torch.randn((width, in_width), device=device, dtype=dtype, generator=random)
         a = [
@@ -55,12 +84,17 @@ def measure(model):
             )
             for _ in slices
         ]
-        b = [
-            torch.randn(
-                (slots, 1, size, rank), device=device, dtype=dtype, generator=random
-            )
-            for size in slices
-        ]
+        b = []
+        for name, size, independent_a in zip(names, slices, a, strict=True):
+            b_rows = torch.stack(adapter_b[name])
+            if shared_a[name].shape != (rank, in_width) or b_rows.shape != (
+                slots,
+                size,
+                rank,
+            ):
+                raise ValueError(f"Unexpected rank or shape in adapter pool for {name}")
+            independent_a[0, 0].copy_(shared_a[name])
+            b.append(b_rows.unsqueeze(1).to(device=device, dtype=dtype))
         shared = [part[:1].expand_as(part) for part in a]
         packed = torch.nn.functional.pad(
             torch.cat([w, *(part[0, 0] for part in shared)]),
@@ -201,20 +235,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument(
+        "--adapter-pool",
         "--pool",
         type=Path,
-        default=DEFAULT_POOL,
-        help="Reserved for consistency with the curve runner",
+        help="Existing Shared-A pool with all 256 adapters",
     )
     parser.add_argument(
         "--output", type=Path, default=HERE / "results/block1_exec_l2cold.csv"
     )
     args = parser.parse_args()
+    try:
+        _, paths = resolve_adapter_pool(args.adapter_pool, args.model)
+    except ValueError as error:
+        parser.error(str(error))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_suffix(".csv.tmp")
     with temporary.open("w", newline="") as file:
         writer = None
-        for row in measure(args.model):
+        for row in measure(args.model, paths):
             if writer is None:
                 writer = csv.DictWriter(file, fieldnames=list(row))
                 writer.writeheader()
