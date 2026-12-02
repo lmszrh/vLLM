@@ -8,6 +8,7 @@ import pickle
 import shutil
 from contextlib import nullcontext
 from pathlib import Path
+import random
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -728,3 +729,141 @@ def test_lag_waiting_keeps_inflight_upload(cpu_worker_factory):
         )
     finally:
         runtime.shutdown()
+
+
+
+def _simulate_m4(cpu_worker_factory, monkeypatch, group, k, skew, count, *, pinned=0):
+    from A.paper_eval_12h.generate_traces import adapter_mapping
+    from vllm.lora.asym import runtime as asym_runtime
+
+    def merge(pool, slots, weights, destination):
+        pool[destination].copy_(
+            sum(pool[slot].float() * weight for slot, weight in zip(slots, weights, strict=True))
+        )
+        return ()
+
+    monkeypatch.setattr(asym_runtime, "gpu_merge_b_weighted", merge)
+    rng = random.Random(f"{group}//0")
+    trace = [adapter_mapping(rng, k, skew, 256) for _ in range(count)]
+    measurements = {}
+    for mode in ("ours", "cpu_full", "gpu_full"):
+        worker, _, _ = cpu_worker_factory(
+            AsymConfig(
+                mode=mode,
+                shared_a_path="/1",
+                adapter_paths={i: f"/{i}" for i in range(1, 257)},
+                b_cache_slots=64,
+                enable_async_prep=False,
+                cpu_merge_threads=1,
+                t_h2d_ms=0.969,
+                t_cpu_merge_base_ms=0.427,
+                t_cpu_merge_per_b_ms=0.546,
+                t_gpu_merge_base_ms=0.181,
+                t_gpu_merge_per_b_ms=0.045,
+            )
+        )
+        for i in range(pinned):
+            key = ((257 + i, 0.5), (289 + i, 0.5))
+            assert worker.cache.reserve(key, force_persistent=True) is not None
+            worker.cache.pin(key)
+        try:
+            for i, row in enumerate(trace):
+                rid = str(i)
+                request = LoRARequest(
+                    rid, row["lora_int_id"], "/1",
+                    composite_lora_ids=tuple(row["atoms"]),
+                    composite_weights=tuple(row["weights"]),
+                )
+                ready, errors = worker.synchronize([(rid, request, False)], set(), {rid}, 0)
+                assert not errors and rid in ready
+            stats = worker.metrics.snapshot()
+            stats["prep_cost_ms"] = (
+                stats["h2d_b_bytes"] / worker.storage.pool[0].nbytes * worker.costs.t_h2d_ms
+                + stats["cpu_merges"] * worker.costs.cpu_merge_ms(k)
+                + stats["gpu_merges"] * worker.costs.gpu_merge_ms(k)
+            )
+            measurements[mode] = stats
+            worker.asym_reset_state()
+            assert worker.cache.req_seq == 0
+            assert not worker.cache.last_seen and not worker.cache.ewma_gap
+            assert worker.cache.eviction_age is None
+        finally:
+            worker.shutdown()
+    return measurements["ours"], measurements["cpu_full"], measurements["gpu_full"]
+
+
+def test_m4_amortizes_hot_atoms_on_zipf_traces(cpu_worker_factory, monkeypatch):
+    h2d_comparisons = {}
+    for group, k, skew, count in (
+        ("T4_comp_k3_zipf12_full", 3, 1.2, 240),
+        ("T6_comp_k8_burst_cap32", 8, 1.5, 500),
+    ):
+        ours, cpu, gpu = _simulate_m4(cpu_worker_factory, monkeypatch, group, k, skew, count)
+        assert ours["gpu_merges"] > 150, (group, ours, cpu, gpu)
+        assert ours["prep_cost_ms"] <= 0.9 * cpu["prep_cost_ms"], (group, ours, cpu)
+        h2d_comparisons[group] = (ours["h2d_b_bytes"], gpu["h2d_b_bytes"])
+    assert all(ours <= 0.9 * gpu for ours, gpu in h2d_comparisons.values()), (
+        h2d_comparisons
+    )
+
+
+def test_m4_keeps_uniform_trace_uploads_near_cpu(cpu_worker_factory, monkeypatch):
+    for pinned in (0, 32):
+        ours, cpu, gpu = _simulate_m4(
+            cpu_worker_factory, monkeypatch, "T5_comp_k8_unif_full", 8, 0.0, 200,
+            pinned=pinned,
+        )
+        assert ours["h2d_b_bytes"] <= 0.9 * gpu["h2d_b_bytes"], (pinned, ours, gpu)
+        if pinned:
+            assert ours["gpu_merges"] == 0
+            assert ours["h2d_b_bytes"] == cpu["h2d_b_bytes"]
+
+
+
+def test_ours_gpu_prep_progresses_behind_pinned_cpu_fallback(cpu_worker_factory, monkeypatch):
+    from vllm.lora.asym import runtime as asym_runtime
+
+    cpu_entered, release_cpu, gpu_completed = Event(), Event(), Event()
+
+    def cpu_merge(*args, **kwargs):
+        cpu_entered.set()
+        assert release_cpu.wait(5)
+
+    def gpu_merge(*args, **kwargs):
+        gpu_completed.set()
+        return ()
+
+    monkeypatch.setattr(asym_runtime, "merge_weighted_bf16", cpu_merge)
+    monkeypatch.setattr(asym_runtime, "gpu_merge_b_weighted", gpu_merge)
+    worker, _, ready_event = cpu_worker_factory(
+        AsymConfig(
+            mode="ours",
+            shared_a_path="/1",
+            adapter_paths={i: f"/{i}" for i in range(1, 81)},
+            b_cache_slots=64,
+            enable_async_prep=True,
+        )
+    )
+    try:
+        for i in range(32):
+            key = ((17 + i, 0.5), (49 + i, 0.5))
+            assert worker.cache.reserve(key, force_persistent=True) is not None
+            worker.cache.pin(key)
+        for atom in range(1, 9):
+            assert worker.cache.reserve(atom) is not None
+            worker._ready[atom] = ready_event()
+        cold = LoRARequest(
+            "cold", 10001, "/9",
+            composite_lora_ids=tuple(range(9, 17)), composite_weights=(0.125,) * 8,
+        )
+        hot = LoRARequest(
+            "hot", 10002, "/1",
+            composite_lora_ids=tuple(range(1, 9)), composite_weights=(0.125,) * 8,
+        )
+        _, errors = worker.synchronize([("cold", cold, False)], set(), {"cold"}, 0)
+        assert not errors and cpu_entered.wait(2)
+        _, errors = worker.synchronize([("hot", hot, False)], set(), {"cold", "hot"}, 0)
+        assert not errors and gpu_completed.wait(2)
+    finally:
+        release_cpu.set()
+        worker.shutdown()

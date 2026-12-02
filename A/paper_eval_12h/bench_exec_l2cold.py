@@ -110,7 +110,7 @@ def measure(model, paths):
     ]
     ws = ProjectionWorkspace(max(SIZES), 1, slots, device, dtype, mock_layers)
     shrink_buffers = [
-        torch.empty((len(a), max(SIZES), rank), device=device, dtype=torch.float32)
+        torch.empty(len(a) * max(SIZES) * rank, device=device, dtype=torch.float32)
         for _, a, _, _, _ in proj
     ]
     for rows in SIZES:
@@ -190,7 +190,7 @@ def measure(model, paths):
                             elif method == "shared_a_storage":
                                 _storage_lora(x, out, shrink, shared, b, *grouped)
                             else:
-                                z = shrink.view(-1)[: len(a) * rows * rank].view(
+                                z = shrink[: len(a) * rows * rank].view(
                                     len(a), rows, rank
                                 )
                                 lora_shrink(x, a, z, *native_meta, 1.0)

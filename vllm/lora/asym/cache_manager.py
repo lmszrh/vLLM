@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
@@ -107,13 +108,18 @@ class AsymCacheManager:
         )
         self._h2d_ms = config.t_h2d_ms
         self.metrics = metrics if metrics is not None else AsymMetrics()
+        self._track_atoms = config.mode == "ours"
+        self.req_seq = 0
+        self.last_seen: dict[int, int] = {}
+        self.ewma_gap: dict[int, float] = {}
+        self.eviction_age: float | None = None
+        self._atom_last_hit: dict[int, int] = {}
         self._clock = clock
         self._sequence = 0
         self._entries: dict[ObjectKey, CacheEntry] = {}
         self._owners: dict[int, ObjectKey] = {}
         history_size = max(4096, slot_count * 16)
         self._combo_hits = _History(history_window_s, history_size)
-        self._atom_fanout = _History(history_window_s, history_size)
 
     def get(self, key: ObjectKey) -> CacheEntry | None:
         return self._entries.get(key)
@@ -123,10 +129,37 @@ class AsymCacheManager:
         now = self._clock()
         if isinstance(key, int):
             return
-        if self._combo_hits.count(key, now) == 0:
-            for atom_id in {atom_id for atom_id, _ in key}:
-                self._atom_fanout.add(atom_id, now)
+        if self._track_atoms:
+            self.req_seq += 1
+            if self.eviction_age is None:
+                pinned = sum(
+                    entry.slot in self._persistent and bool(entry.pins)
+                    for entry in self._entries.values()
+                )
+                self.eviction_age = max(
+                    1.0, (self.persistent_slots - pinned) / max(1, len(key))
+                )
+            for atom in {atom for atom, _ in key}:
+                if atom in self.last_seen:
+                    gap = self.req_seq - self.last_seen[atom]
+                    self.ewma_gap[atom] = 0.7 * self.ewma_gap.get(atom, gap) + 0.3 * gap
+                self.last_seen[atom] = self.req_seq
         self._combo_hits.add(key, now)
+
+    def _expected_reuses(self, atom: int) -> float:
+        gap = self.ewma_gap.get(atom, math.inf)
+        return (self.eviction_age or 0.0) / max(1.0, gap)
+
+    def expected_uses(self, atom: int) -> float:
+        return 1.0 + self._expected_reuses(atom)
+
+    def _evict(self, key: ObjectKey) -> None:
+        if self._track_atoms and isinstance(key, int):
+            age = self.req_seq - self._atom_last_hit[key]
+            if self.eviction_age is not None:
+                self.eviction_age = 0.8 * self.eviction_age + 0.2 * age
+        self.discard(key)
+        self.metrics.add("evictions")
 
     def combo_hits(self, key: ComboKey) -> int:
         return self._combo_hits.count(key, self._clock())
@@ -137,7 +170,7 @@ class AsymCacheManager:
         value = 0.0
         if self.eviction_policy == "value":
             if isinstance(entry.key, int):
-                value = self._atom_fanout.value(entry.key, now) * self._h2d_ms
+                value = -math.expm1(-self._expected_reuses(entry.key)) * self._h2d_ms
             else:
                 value = self._combo_hits.value(entry.key, now) * entry.prep_ms
         return value, entry.last_used, entry.slot
@@ -203,16 +236,24 @@ class AsymCacheManager:
         *,
         prep_ms: float = 0.0,
         force_persistent: bool = False,
+        atom_eviction_headroom_ms: float | None = None,
     ) -> tuple[CacheEntry, ...] | None:
         """Reserve all keys together or leave the cache mapping unchanged."""
         unique = tuple(dict.fromkeys(keys))
         assignments = self._plan(unique, force_persistent)
         if assignments is None:
             return None
+        if atom_eviction_headroom_ms is not None:
+            penalty = sum(
+                -math.expm1(-self._expected_reuses(assignment.victim)) * self._h2d_ms
+                for assignment in assignments
+                if isinstance(assignment.victim, int)
+            )
+            if penalty >= atom_eviction_headroom_ms:
+                return None
         for assignment in assignments:
             if assignment.victim is not None:
-                self.discard(assignment.victim)
-                self.metrics.add("evictions")
+                self._evict(assignment.victim)
             self._entries[assignment.key] = CacheEntry(
                 assignment.key, assignment.slot, assignment.ephemeral, prep_ms, 0
             )
@@ -220,6 +261,8 @@ class AsymCacheManager:
             if assignment.ephemeral:
                 self.metrics.add("ephemeral_bypasses")
         for key in unique:
+            if self._track_atoms and isinstance(key, int):
+                self._atom_last_hit[key] = self.req_seq
             self._touch(self._entries[key])
         return tuple(self._entries[key] for key in unique)
 
@@ -283,8 +326,7 @@ class AsymCacheManager:
             )
             if victim is None:
                 return False
-            self.discard(victim.key)
-            self.metrics.add("evictions")
+            self._evict(victim.key)
             swap_slot = victim.slot
         self._persistent.remove(swap_slot)
         self._ephemeral_slots.remove(entry.slot)
@@ -300,6 +342,8 @@ class AsymCacheManager:
             return False
         del self._entries[key]
         del self._owners[entry.slot]
+        if self._track_atoms and isinstance(key, int):
+            del self._atom_last_hit[key]
         return True
 
     def asym_reset_state(self) -> None:
@@ -309,7 +353,11 @@ class AsymCacheManager:
         self._persistent = set(range(self.persistent_slots))
         self._ephemeral_slots = set(range(self.persistent_slots, self.slot_count))
         self._combo_hits.clear()
-        self._atom_fanout.clear()
+        self.req_seq = 0
+        self.last_seen.clear()
+        self.ewma_gap.clear()
+        self.eviction_age = None
+        self._atom_last_hit.clear()
 
     def snapshot(self) -> dict[ObjectKey, CacheEntry]:
         return {key: replace(entry) for key, entry in self._entries.items()}

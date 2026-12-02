@@ -21,7 +21,6 @@ from vllm.lora.asym.materializer import (
     merge_weighted_bf16,
 )
 from vllm.lora.asym.metrics import AsymMetrics
-from vllm.lora.asym.scheduler_ext import choose_placement
 from vllm.lora.asym.shared_storage import SharedStorage
 from vllm.lora.request import LoRARequest
 
@@ -62,6 +61,7 @@ class _Binding:
 
 @dataclass
 class _Job:
+    prep: AsyncPrepManager
     missing: tuple[int, ...] = ()
     inputs: tuple[int, ...] = ()
 
@@ -94,6 +94,18 @@ class AsymWorkerRuntime:
             enabled=self.config.enable_async_prep, workers=1, metrics=self.metrics
         )
         self.stream = torch.cuda.Stream(device=self.device)
+        mixed_async = (
+            self.mode == "ours"
+            and self.config.merge_placement == "auto"
+            and self.config.enable_async_prep
+        )
+        self.cpu_prep = (
+            AsyncPrepManager(enabled=True, workers=1, metrics=self.metrics)
+            if mixed_async else self.prep
+        )
+        self.cpu_stream = (
+            torch.cuda.Stream(device=self.device) if mixed_async else self.stream
+        )
         self._paths = dict(self.config.adapter_paths)
         self._retired_ids: set[int] = set()
         self._host_lock = Lock()
@@ -253,15 +265,15 @@ class AsymWorkerRuntime:
 
         for key, job in list(self._jobs.items()):
             try:
-                result = self.prep.poll(key)
+                result = job.prep.poll(key)
             except Exception as error:
                 # The task drains any already submitted writes before raising.
                 self._failures[key] = str(error)
-                self.prep.forget(key)
+                job.prep.forget(key)
                 self._complete(key, job, None)
                 continue
             if result is not None:
-                self.prep.forget(key)
+                job.prep.forget(key)
                 self._complete(key, job, result.event)
 
         # Cache evictions can replace a slot without touching its old key here.
@@ -294,6 +306,8 @@ class AsymWorkerRuntime:
         inputs: tuple[int, ...],
         prefetched: bool,
     ) -> None:
+        prep = self.prep if placement == "gpu" else self.cpu_prep
+        stream = self.stream if placement == "gpu" else self.cpu_stream
         pool = self.storage.pool
         atoms = _atoms(key)
         weights = _weights(request, key)
@@ -322,10 +336,10 @@ class AsymWorkerRuntime:
                     self.metrics.add("cpu_merges")
                     keepalive.append(merged)
                 try:
-                    with torch.cuda.stream(self.stream):
+                    with torch.cuda.stream(stream):
                         if placement == "gpu":
                             for event in source_events:
-                                self.stream.wait_event(event)
+                                stream.wait_event(event)
                             for (_, source_slot), source in zip(
                                 transfers, keepalive, strict=True
                             ):
@@ -340,23 +354,23 @@ class AsymWorkerRuntime:
                             pool[slot].copy_(source, non_blocking=True)
                             self.metrics.add("h2d_b_bytes", source.nbytes)
                         event = torch.cuda.Event()
-                        event.record(self.stream)
+                        event.record(stream)
                 except Exception:
                     # An exceptional partial submission must finish before its
                     # pinned destination and host buffers can be reclaimed.
-                    self.stream.synchronize()
+                    stream.synchronize()
                     raise
                 return PrepResult(event=event, keepalive=keepalive)
 
         self.cache.pin(key)
-        self._jobs[key] = _Job(missing, inputs)
+        self._jobs[key] = _Job(prep, missing, inputs)
         for produced in (key, *missing):
             self._ready.pop(produced, None)
             self._preparing[produced] = key
         try:
             start = monotonic() if not self.config.enable_async_prep else None
             try:
-                self.prep.submit(key, prepare, prefetched=prefetched)
+                prep.submit(key, prepare, prefetched=prefetched)
             finally:
                 if start is not None:
                     self.metrics.add(
@@ -385,36 +399,51 @@ class AsymWorkerRuntime:
             return True
 
         atoms = tuple(atom for atom, _ in key)
-        placement = "cpu"
-        if self.mode in ("ours", "gpu_full"):
+        if self._requires_gpu_merge or (
+            self.mode == "ours" and self.config.merge_placement == "auto"
+        ):
             missing = tuple(atom for atom in atoms if self._ready_event(atom) is None)
-            feasible = not any(
-                atom in self._preparing for atom in atoms
-            ) and self.cache.can_reserve((key, *atoms))
-            resident = len(atoms) - len(missing)
-            if self._requires_gpu_merge:
-                if not feasible:
-                    return False
-                placement = "gpu"
-            else:
-                placement = choose_placement(
-                    self.config, self.costs, len(atoms), resident, gpu_feasible=feasible
+            entries = None
+            pending_atoms = tuple(atom for atom in atoms if atom in self._preparing)
+            if pending_atoms and not self._requires_gpu_merge:
+                # Reuse uploads already queued by another combination.
+                unloaded = tuple(atom for atom in missing if atom not in self._preparing)
+                gpu_ms = self.costs.gpu_merge_ms(len(atoms)) + sum(
+                    self.costs.t_h2d_ms / self.cache.expected_uses(atom)
+                    for atom in unloaded
                 )
-            if placement == "gpu":
-                entries = self.cache.reserve_many((key, *atoms))
-                assert entries is not None
+                if gpu_ms < self.costs.cpu_ms(len(atoms)) and self.cache.can_reserve(
+                    (key, *atoms)
+                ):
+                    return False
+            if not pending_atoms:
+                if self._requires_gpu_merge:
+                    entries = self.cache.reserve_many((key, *atoms))
+                else:
+                    gpu_ms = self.costs.gpu_merge_ms(len(atoms)) + sum(
+                        self.costs.t_h2d_ms / self.cache.expected_uses(atom)
+                        for atom in missing
+                    )
+                    entries = self.cache.reserve_many(
+                        (key, *atoms),
+                        atom_eviction_headroom_ms=self.costs.cpu_ms(len(atoms)) - gpu_ms,
+                    )
+            if entries is not None:
+                resident = len(atoms) - len(missing)
                 entries[0].prep_ms = self.costs.gpu_ms(len(atoms), resident)
                 for atom in atoms:
                     self.cache.pin(atom)
                 self._submit(
-                    key, entries[0].slot, request, placement, missing, atoms, prefetched
+                    key, entries[0].slot, request, "gpu", missing, atoms, prefetched
                 )
                 return True
+            if self._requires_gpu_merge:
+                return False
 
         entry = self.cache.reserve(key, prep_ms=self.costs.cpu_ms(len(atoms)))
         if entry is None:
             return False
-        self._submit(key, entry.slot, request, placement, (), (), prefetched)
+        self._submit(key, entry.slot, request, "cpu", (), (), prefetched)
         return True
 
     def _start_atomic(
@@ -532,7 +561,9 @@ class AsymWorkerRuntime:
             self._blocked_since.setdefault(request_id, monotonic())
             try:
                 prepared = self._prepare(request_id, request, prefetched=bool(running))
-                if urgent and not prepared and self.mode != "dymerge_lag":
+                if urgent and not prepared and self.mode != "dymerge_lag" and not (
+                    self.mode == "ours" and self.config.merge_placement == "auto"
+                ):
                     break
             except ValueError as error:
                 errors[request_id] = str(error)
@@ -614,6 +645,8 @@ class AsymWorkerRuntime:
 
     def asym_reset_state(self) -> None:
         self.prep.asym_reset_state()
+        if self.cpu_prep is not self.prep:
+            self.cpu_prep.asym_reset_state()
         bindings = (*self._bindings.values(), *self._retiring)
         for binding in bindings:
             if binding.compute_event is not None:
@@ -665,6 +698,8 @@ class AsymWorkerRuntime:
 
     def shutdown(self) -> None:
         self.prep.shutdown()
+        if self.cpu_prep is not self.prep:
+            self.cpu_prep.shutdown()
         self.stream.synchronize()
         if self.config.metrics_path:
             self.metrics.write_json(self.config.metrics_path)

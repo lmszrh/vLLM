@@ -7,7 +7,6 @@
 import argparse
 import csv
 import json
-import math
 import statistics
 from collections import defaultdict
 from pathlib import Path
@@ -27,13 +26,28 @@ STYLE = {
     "gpu_full": ("#cc79a7", "h"),
     "ours": ("#4c78a8", "*"),
 }
+LABELS = {
+    "no_lora": "Base (No LoRA)",
+    "off": "vLLM (Native)",
+    "native_indep_a": "vLLM (Native)",
+    "shared_a_storage": "Shared-A (Storage)",
+    "shared_a_dense": "Shared-A (Dense)",
+    "shared_a_aug": "Shared-A (Aug)",
+    "vllm_concat": "vLLM-Concat",
+    "dymerge_lag": "DyMerge-LAG",
+    "cpu_full": "Asym-CPU",
+    "gpu_full": "Asym-GPU",
+    "ours": "Asym (Ours)",
+    "ours_full": "Asym (Ours)",
+    "w/o_async_prep": "-Async",
+    "w/o_ephemeral_bypass": "-Ephemeral",
+    "eviction_lru": "LRU",
+    "force_cpu_merge": "Force-CPU",
+    "force_gpu_merge": "Force-GPU",
+}
 ABLATION = (
-    "ours_full",
-    "w/o_ephemeral_bypass",
-    "w/o_async_prep",
-    "eviction_lru",
-    "force_cpu_merge",
-    "force_gpu_merge",
+    "ours_full", "w/o_async_prep", "w/o_ephemeral_bypass",
+    "eviction_lru", "force_cpu_merge", "force_gpu_merge",
 )
 FILES = (
     "fig1_exec_l2cold.png",
@@ -81,6 +95,8 @@ def dummy():
                         scheduler_ctrl_ms=50 + 4 * i,
                         prep_exposed_wait_ms=120 + 8 * i,
                         gpu_step_exec_ms=300 + 22 * i,
+                        h2d_b_bytes=10**9 * (i + 1),
+                        wall_s=1.0,
                     )
                 )
 
@@ -88,7 +104,7 @@ def dummy():
         add(
             exp,
             ("off", "shared_a_storage", "shared_a_dense", "shared_a_aug"),
-            (2, 4, 6),
+            (16, 32, 64, 128, 256) if exp == "E2" else (2, 4, 6),
         )
     for exp in ("E3a", "E3b", "E3c"):
         add(exp, COMPOSITES, (2, 4, 6))
@@ -130,47 +146,45 @@ def render(baseline, rows, output, is_dummy):
 
     output.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update(
-        {"font.size": 9, "axes.spines.top": False, "axes.spines.right": False}
+        {
+            "font.family": "STIXGeneral", "font.size": 8,
+            "axes.spines.top": False, "axes.spines.right": False,
+            "axes.linewidth": 0.6, "xtick.labelsize": 7, "ytick.labelsize": 7,
+            "pdf.fonttype": 42,
+        }
     )
     complete = [r for r in rows if r["status"] == "OK"]
 
     def setup(n, rows=1):
         fig, axes = plt.subplots(
-            rows, n, figsize=(3.65 * n, 3.35 * rows), squeeze=False
+            rows, n, figsize=(3.4 if n == 1 else 7.0, 1.95 * rows), squeeze=False
         )
         return fig, list(axes.flat)
 
     def save(fig, axes, index):
         handles = {}
-        for ax in axes:
+        for i, ax in enumerate(axes):
             ax.grid(axis="y", color=".90", linewidth=0.5)
             ax.set_axisbelow(True)
-            for label, shared_axes in (
-                (ax, ax.get_shared_y_axes()),
-                (ax, ax.get_shared_x_axes()),
-            ):
-                assert len(shared_axes.get_siblings(label)) == 1, "Shared or twin axis"
+            if len(axes) > 1:
+                ax.set_title(f"({chr(97 + i)}) {ax.get_title()}", loc="left")
             h, labels = ax.get_legend_handles_labels()
             handles.update(zip(labels, h, strict=True))
-        assert len(fig.axes) == len(axes) and handles
-        legend = fig.legend(
-            handles.values(),
-            handles.keys(),
-            ncol=min(5, len(handles)),
-            loc="upper center",
-            fontsize=8,
-            frameon=False,
-        )
+        top = 1
+        if handles:
+            ncol = min(4, len(handles))
+            legend = fig.legend(
+                handles.values(), handles.keys(), ncol=ncol, loc="upper center",
+                bbox_to_anchor=(0.5, 1), fontsize=7, frameon=False,
+                columnspacing=1.2, handletextpad=0.4, borderaxespad=0,
+            )
+            fig.canvas.draw()
+            top = legend.get_window_extent().y0 / fig.bbox.height
+        fig.tight_layout(rect=(0, 0.035 if is_dummy else 0, 1, top), pad=0.55)
         if is_dummy:
             fig.text(0.5, 0.01, "SYNTHETIC LAYOUT CHECK", ha="center", color=".4")
-        fig.tight_layout(
-            rect=(0, 0.045 if is_dummy else 0, 1, 1 - 0.77 / fig.get_figheight())
-        )
-        fig.canvas.draw()
-        bounds = legend.get_window_extent()
-        assert 0 <= bounds.x0 < bounds.x1 <= fig.bbox.width
-        assert 0 <= bounds.y0 < bounds.y1 <= fig.bbox.height
         fig.savefig(output / FILES[index], dpi=300)
+        fig.savefig(output / Path(FILES[index]).with_suffix(".pdf"))
         plt.close(fig)
 
     def line(ax, series):
@@ -179,7 +193,7 @@ def render(baseline, rows, output, is_dummy):
                 continue
             color, marker = STYLE[method]
             x, y = zip(*sorted(points), strict=True)
-            ax.plot(x, y, label=method, marker=marker, color=color, markersize=4)
+            ax.plot(x, y, label=LABELS.get(method, method), marker=marker, color=color, markersize=3, linewidth=1.0)
 
     fig, axes = setup(2)
     for ax, active in zip(axes, (1, 32), strict=True):
@@ -190,6 +204,7 @@ def render(baseline, rows, output, is_dummy):
         line(ax, points)
         ax.set(
             xscale="log",
+            yscale="log",
             xlabel="Tokens per step",
             ylabel="28-layer estimate (ms)",
             title=f"Up to {active} active adapters",
@@ -204,29 +219,25 @@ def render(baseline, rows, output, is_dummy):
         line(ax, series)
         ax.set(xlabel=xlabel, ylabel=ylabel, title=exp)
 
-    fig, axes = setup(3)
-    for ax, exp in zip(axes, ("E1a", "E1b", "E2"), strict=True):
-        if exp == "E2":
-            curve_panel(
-                ax,
-                exp,
-                lambda r: r["curve"]["slots"],
-                "ttft_ms_p95",
-                "GPU slots",
-                "P95 TTFT (ms)",
-            )
-        else:
-            curve_panel(
-                ax,
-                exp,
-                lambda r: r["point"]["rps"],
-                "ttft_ms_p95",
-                "Offered RPS",
-                "P95 TTFT (ms)",
-            )
-        ax.axhline(
-            2000, color=".5", linestyle="--", linewidth=0.8, label="Strict TTFT SLO"
+    slots = (16, 32, 64, 128, 256)
+    fig, axes = setup(3, rows=2)
+    for i, (exp, title) in enumerate((
+        ("E1a", "64 resident adapters"), ("E1b", "256 adapters"), ("E2", "Slot capacity"),
+    )):
+        x = (
+            (lambda r: slots.index(r["curve"]["slots"])) if exp == "E2"
+            else (lambda r: r["point"]["rps"])
         )
+        for ax, metric, ylabel in (
+            (axes[i], "ttft_ms_p95", "P95 TTFT (ms)"),
+            (axes[i + 3], "strict_slo_goodput", "Strict SLO goodput (req/s)"),
+        ):
+            curve_panel(ax, exp, x, metric, "GPU slots" if exp == "E2" else "Offered RPS", ylabel)
+            ax.set_title(title)
+            if exp == "E2":
+                ax.set_xticks(range(len(slots)), slots)
+        axes[i].axhline(2000, color=".45", ls="--", lw=0.8,
+                        label="Strict TTFT SLO")
     save(fig, axes, 1)
 
     fig, axes = setup(3, rows=2)
@@ -255,6 +266,12 @@ def render(baseline, rows, output, is_dummy):
             "Offered RPS",
             "Strict SLO goodput (req/s)",
         )
+    for i, exp in enumerate(("E3a", "E3b", "E3c")):
+        if i < 2:
+            axes[i].set(yscale="log", ylim=(100, 100000))
+        if any(r["curve"]["experiment"] == exp and r["status"] in {"OOM", "REUSED_OOM"} for r in rows):
+            axes[i].text(0.04, 0.94, "vLLM-Concat: OOM", transform=axes[i].transAxes,
+                         va="top", color=STYLE["vllm_concat"][0], fontsize=7)
     save(fig, axes, 2)
 
     sweeps = [("E4a", "k", "skew", 0.0), ("E4a", "k", "skew", 1.5)]
@@ -272,59 +289,59 @@ def render(baseline, rows, output, is_dummy):
             "SLO goodput (req/s)",
             lambda r, fixed=fixed, setting=setting: r["point"][fixed] == setting,
         )
-        ax.set_title(f"{exp} · {fixed}={setting:g}")
+        ax.set_title(f"{fixed}={setting:g}")
+        if field == "k":
+            ax.set_xticks((1, 2, 3, 4, 8))
+            if any(
+                r["curve"]["experiment"] == exp and r["point"][fixed] == setting
+                and r["point"]["k"] == 8 and r["status"] in {"OOM", "REUSED_OOM"}
+                for r in rows
+            ):
+                ax.text(8, 0.94, "vLLM-Concat: OOM", transform=ax.get_xaxis_transform(),
+                        ha="right", va="top", fontsize=7, color=STYLE["vllm_concat"][0])
     save(fig, axes, 3)
 
-    ablation_panels = ["E5_long", "E5_short"]
-    if "E6a" in experiments:
-        ablation_panels.extend(("E6a", "E6b", "E6c", "E6d"))
-    fig, axes = setup(3, rows=2) if len(ablation_panels) == 6 else setup(2)
-    for ax, exp in zip(axes, ablation_panels, strict=True):
-        values = defaultdict(list)
-        for r in complete:
-            if r["curve"]["experiment"] == exp:
-                values[r["curve"]["method"]].append(r["ttft_ms_p95"])
-        for i, (method, samples) in enumerate(values.items()):
-            width = (
-                (4.303 * statistics.stdev(samples) / math.sqrt(3))
-                if len(samples) == 3
-                else 0
+    fig, axes = setup(2, rows=2)
+    for col, (exp, title) in enumerate((("E5_long", "Long requests"), ("E5_short", "Short bursts"))):
+        measured = {r["curve"]["method"]: r for r in complete if r["curve"]["experiment"] == exp}
+        methods = [m for m in ABLATION if m in measured]
+        for row, (field, ylabel, scale) in enumerate((
+            ("ttft_ms_p95", "P95 TTFT (ms)", 1),
+            ("h2d_b_bytes", "B H2D (GB)", 1e9),
+        )):
+            ax = axes[row * 2 + col]
+            bars = ax.bar(
+                range(len(methods)), [measured[m][field] / scale for m in methods],
+                width=0.32, color=[STYLE["ours"][0] if m == "ours_full" else "#aab4bf" for m in methods],
             )
-            color = STYLE.get(method, STYLE["ours"])[0]
-            ax.bar(
-                i,
-                statistics.mean(samples),
-                yerr=width,
-                color=color,
-                alpha=0.6 + 0.35 * ((i % 3) / 2),
-                label=method if method in STYLE else ("ours" if i == 0 else None),
-            )
-        ax.set_xticks(
-            range(len(values)), list(values), rotation=40, ha="right", fontsize=7
-        )
-        ax.set(title=exp, ylabel="P95 TTFT (ms)")
+            ax.bar_label(bars, fmt="%.2f", padding=2, fontsize=6.5)
+            ax.margins(y=0.19)
+            ax.set_xticks(range(len(methods)), [LABELS[m] for m in methods], rotation=23, ha="right")
+            ax.set(title=title, ylabel=ylabel, ylim=(0, ax.get_ylim()[1]))
     save(fig, axes, 4)
 
+    overhead = [r for r in complete if all(key in r for key in (*OVERHEAD, "wall_s"))]
+    method_order = ("dymerge_lag", "cpu_full", "gpu_full", "ours_full", "w/o_async_prep")
+    samples = defaultdict(list)
+    for r in overhead:
+        exp, method = r["curve"]["experiment"], r["curve"]["method"]
+        if (exp == "E3c" and r["point"]["rps"] == 20 and method in method_order[:3]) or (
+            exp == "E5_short" and method in method_order[3:]
+        ):
+            samples[method].append(r)
     fig, axes = setup(1)
     ax = axes[0]
-    values = defaultdict(list)
-    for r in complete:
-        if r["curve"]["experiment"] == "E3c" and all(key in r for key in OVERHEAD):
-            values[r["curve"]["method"]].append(r)
-    bottoms = [0.0] * len(values)
-    for field, color, label in zip(
-        OVERHEAD,
-        ("#de8f05", "#cc78bc", "#0173b2"),
-        ("Scheduler", "Prep wait", "Execution"),
-        strict=True,
-    ):
-        heights = [statistics.mean(r[field] for r in rs) for rs in values.values()]
-        ax.bar(range(len(values)), heights, bottom=bottoms, color=color, label=label)
-        bottoms = [a + b for a, b in zip(bottoms, heights, strict=True)]
-    ax.set_xticks(range(len(values)), list(values), rotation=30, ha="right")
-    ax.set(
-        ylabel="Mean per-run wall time (ms)", title="E3c execution and control overhead"
-    )
+    methods = [m for m in method_order if samples[m]]
+    for i, (field, label, color) in enumerate(zip(
+        OVERHEAD[:2], ("Scheduler", "Exposed prep wait"), ("#4c78a8", "#d55e00"), strict=True
+    )):
+        ax.bar(
+            [x + (i - 0.5) * 0.19 for x in range(len(methods))],
+            [100 * statistics.mean(r[field] / (1000 * r["wall_s"]) for r in samples[m]) for m in methods],
+            width=0.18, label=label, color=color,
+        )
+    ax.set_xticks(range(len(methods)), [LABELS[m] for m in methods], rotation=18, ha="right")
+    ax.set(ylabel="Share of wall time (%)", ylim=(0, max(10, ax.get_ylim()[1])))
     save(fig, axes, 5)
     if not is_dummy:
         summary = [
@@ -339,9 +356,29 @@ def render(baseline, rows, output, is_dummy):
         for r in rows:
             curve, point = r["curve"], r["point"]
             summary.append(
-                f"| {curve['experiment']} | {curve['method']} | {point['rps']:g} | "
-                f"{r['status']} | {r.get('ttft_ms_p95', 0):.2f} | "
-                f"{r.get('strict_slo_goodput', 0):.2f} |"
+                f"| {curve['experiment']} | {LABELS.get(curve['method'], curve['method'])} | {point['rps']:g} | "
+                f"{r['status']} | "
+                + (" | ".join(f"{r[k]:.2f}" for k in ("ttft_ms_p95", "strict_slo_goodput"))
+                   if r["status"] == "OK" else "— | —")
+                + " |"
+            )
+        summary.extend((
+            "", "## Measured overhead", "",
+            "Shares use elapsed point wall time as the denominator. Timer categories "
+            "can overlap and need not sum to 100%.",
+            "",
+            "| Experiment | Method | Trace | Slots | Wall (ms) | Scheduler (ms) | "
+            "Exposed prep wait (ms) | GPU step (ms) | Scheduler (%) | Exposed prep wait (%) |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ))
+        for r in overhead:
+            c, p = r["curve"], r["point"]
+            wall = 1000 * r["wall_s"]
+            scheduler, prep, execution = (r[field] for field in OVERHEAD)
+            summary.append(
+                f"| {c['experiment']} | {LABELS[c['method']]} | {p['file']} | {c['slots']} | "
+                f"{wall:.6f} | {scheduler:.6f} | {prep:.6f} | {execution:.6f} | "
+                f"{100 * scheduler / wall:.6f} | {100 * prep / wall:.6f} |"
             )
         (output.parent / "PAPER_EVAL_REPORT.md").write_text("\n".join(summary) + "\n")
 

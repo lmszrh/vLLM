@@ -18,7 +18,7 @@ def _merge_kernel(
         weight = tl.load(weights + j)
         src = tl.load(pool + src_slot * SIZE + offsets, mask, other=0)
         acc = tl.fma(src.to(tl.float32), weight, acc)
-    tl.store(pool + dst_slot.to(tl.int64) * SIZE + offsets, acc, mask)
+    tl.store(pool + tl.cast(dst_slot, tl.int64) * SIZE + offsets, acc, mask)
 
 
 def launch_gpu_merge(

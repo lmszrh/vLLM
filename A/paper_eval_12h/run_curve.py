@@ -11,12 +11,41 @@ import os
 import shutil
 import statistics
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from common import TIMEOUT, adapter_paths, atomic_json, merge_concat, slo
 
 
-def open_loop(engine, requests, params, loras):
+class ConcatDiskPool:
+    def __init__(self, directory, paths, k):
+        self.directory = directory
+        self.paths = paths
+        atom_bytes = (Path(paths[1]) / "adapter_model.safetensors").stat().st_size
+        self.max_disk_entries = min(40, (8 * 1024**3 - 1) // (k * atom_bytes))
+        self.in_use = OrderedDict()
+
+    def acquire(self, identifier, atoms, weights):
+        if identifier not in self.in_use:
+            if len(self.in_use) >= self.max_disk_entries:
+                victim = next((key for key, refs in self.in_use.items() if refs == 0), None)
+                if victim is None:
+                    return None
+                shutil.rmtree(self.directory / str(victim))
+                del self.in_use[victim]
+            path = merge_concat(self.directory, identifier, atoms, weights, self.paths)
+            self.in_use[identifier] = 0
+        else:
+            path = str(self.directory / str(identifier))
+        self.in_use.move_to_end(identifier)
+        self.in_use[identifier] += 1
+        return path
+
+    def release(self, identifier):
+        self.in_use[identifier] -= 1
+
+
+def open_loop(engine, requests, params, loras, concat=None):
     """Bill latency from the scheduled arrival, including injector delay."""
     start = time.monotonic()
     wall_start = time.time()
@@ -34,11 +63,20 @@ def open_loop(engine, requests, params, loras):
             if start + row["arrival_offset_s"] > now:
                 break
             rid = str(next_request)
+            lora = loras[next_request]
+            if concat is not None and lora is None:
+                from vllm.lora.request import LoRARequest
+
+                identifier = row["lora_int_id"]
+                path = concat.acquire(identifier, tuple(row["atoms"]), tuple(row["weights"]))
+                if path is None:
+                    break
+                lora = LoRARequest(str(identifier), identifier, path)
             engine.add_request(
                 rid,
                 {"prompt_token_ids": row["prompt_token_ids"]},
                 params[next_request],
-                lora_request=loras[next_request],
+                lora_request=lora,
                 arrival_time=wall_start + row["arrival_offset_s"],
             )
             injection_lag[next_request] = max(
@@ -70,13 +108,16 @@ def open_loop(engine, requests, params, loras):
             if result.finished:
                 if not count:
                     raise RuntimeError(
-                        f"Request {result.request_id} finished without tokens"
+                        f"Request {result.request_id} finished without tokens: "
+                        f"{result.outputs[0].finish_reason}: {result.outputs[0].stop_reason}"
                     )
                 index = int(result.request_id)
                 if count != requests[index]["max_tokens"]:
                     raise RuntimeError(
                         f"Request {index} failed to consume its token budget"
                     )
+                if concat is not None and loras[index] is None:
+                    concat.release(requests[index]["lora_int_id"])
                 arrival = start + requests[index]["arrival_offset_s"]
                 ttft = (first[result.request_id] - arrival) * 1000
                 e2e = (now - arrival) * 1000
@@ -184,8 +225,7 @@ def run_point(engine, curve, point, paths, concat_pool):
         elif len(atoms) == 1:
             lora = LoRARequest(str(identifier), identifier, paths[identifier])
         elif mode == "vllm_concat":
-            path = merge_concat(concat_pool, identifier, atoms, weights, paths)
-            lora = LoRARequest(str(identifier), identifier, path)
+            lora = None
         else:
             lora = LoRARequest(
                 str(identifier),
@@ -216,7 +256,8 @@ def run_point(engine, curve, point, paths, concat_pool):
         ]
         open_loop(engine, warm_rows, warm_params, warm_loras)
     engine.collective_rpc("asym_eval_observer", args=(True,))
-    measured, duration = open_loop(engine, rows, params, loras)
+    concat = ConcatDiskPool(concat_pool, paths, curve["k"]) if mode == "vllm_concat" else None
+    measured, duration = open_loop(engine, rows, params, loras, concat)
     (observer,) = engine.collective_rpc("asym_eval_observer")
     metrics = engine.collective_rpc("asym_metrics")[0] if has_asym else {}
     (transfer,) = engine.collective_rpc("asym_eval_transfer")

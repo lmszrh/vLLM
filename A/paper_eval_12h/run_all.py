@@ -324,10 +324,10 @@ def run_curve(curve, model, pool, work, resume, supervisor):
         output = Path(point["output"])
         if not resume:
             output.unlink(missing_ok=True)
-        if "reuse_result" in point or "reuse_oom" in point:
-            derived.append(point)
-        elif output.exists():
+        if output.exists():
             supervisor.record(curve, point, json.loads(output.read_text()))
+        elif "reuse_result" in point or "reuse_oom" in point:
+            derived.append(point)
         else:
             pending.append(point)
     native = curve["mode"] in {"off", "no_lora", "vllm_concat"} and not curve.get(
@@ -519,7 +519,7 @@ def main():
     )
     parser.add_argument("--results", type=Path, default=HERE / "results")
     parser.add_argument("--knee-long", type=float, default=3.0)
-    parser.add_argument("--knee-short", type=float, default=26.0)
+    parser.add_argument("--knee-short", type=float, default=20.0)
     parser.add_argument(
         "--blocks", nargs="+", type=int, choices=range(1, 6), default=list(range(1, 6))
     )

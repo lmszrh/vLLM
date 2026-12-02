@@ -21,7 +21,7 @@ SPECS = {
     "T3_single_slot_scale": (300, 64, 1, 0.8, 256, (10.0,)),
     "T4_comp_k3_zipf12_full": (240, 0, 3, 1.2, 256, (1.5, 2.5, 3.5, 4.5, 5.5)),
     "T5_comp_k8_unif_full": (200, 0, 8, 0.0, 256, (1.0, 2.0, 3.0, 4.0, 5.0)),
-    "T6_comp_k8_burst_cap32": (500, 32, 8, 1.5, 256, (10.0, 18.0, 26.0, 34.0, 42.0)),
+    "T6_comp_k8_burst_cap32": (500, 32, 8, 1.5, 256, (8.0, 14.0, 20.0, 26.0, 32.0)),
 }
 
 
@@ -129,7 +129,7 @@ def p95(values):
     return statistics.quantiles(values, n=100, method="inclusive")[94]
 
 
-def generate(source, provenance, out):
+def generate(source, provenance, out, *, t6_only=False):
     assert len(source) >= 500
     for row in source:
         assert isinstance(row["output_tokens"], int) and row["output_tokens"] > 0
@@ -141,6 +141,9 @@ def generate(source, provenance, out):
     points = []
     combos = {}
     for group, variant, (n, cap, k, skew, maximum, rates) in variants():
+        if t6_only and not group.startswith("T6_"):
+            continue
+        in_cap = 128 if group.startswith("T6_") else None
         for seed in range(3):
             ids = stratified(source, n, random.Random(seed))
             adapters = random.Random(f"{group}/{variant}/{seed}")
@@ -159,7 +162,7 @@ def generate(source, provenance, out):
                     dict(
                         mapping,
                         source_index=i,
-                        prompt_token_ids=src["prompt_token_ids"],
+                        prompt_token_ids=src["prompt_token_ids"][:in_cap],
                         output_tokens=min(src["output_tokens"], cap)
                         if cap
                         else src["output_tokens"],
@@ -207,6 +210,18 @@ def generate(source, provenance, out):
                         arrival_window_s=offset,
                     )
                 )
+    if t6_only:
+        manifest = json.loads((out / "trace_manifest.json").read_text())
+        assert manifest["source"] == provenance
+        old_points = manifest["points"]
+        position = next(i for i, p in enumerate(old_points) if p["group"].startswith("T6_"))
+        old_t6 = [p for p in old_points if p["group"].startswith("T6_")]
+        new_files = {p["file"] for p in points}
+        for point in old_t6:
+            if point["file"] not in new_files:
+                (out / point["file"]).unlink()
+        unchanged = [p for p in old_points if not p["group"].startswith("T6_")]
+        points = unchanged[:position] + points + unchanged[position:]
     assert len(points) == 138
     (out / "trace_manifest.json").write_text(
         json.dumps(
@@ -235,6 +250,7 @@ def main():
         action="store_true",
         help="Generate deterministic tokens for a length-only source",
     )
+    parser.add_argument("--t6-only", action="store_true")
     args = parser.parse_args()
     if args.require_real and args.allow_length_only:
         parser.error("Choose either original token IDs or length-only input")
@@ -267,7 +283,7 @@ def main():
     else:
         source = list(synthetic_source())
         provenance = {"kind": "synthetic_cpu_fixture", "seed": 224}
-    generate(source, provenance, args.out)
+    generate(source, provenance, args.out, t6_only=args.t6_only)
 
 
 if __name__ == "__main__":
